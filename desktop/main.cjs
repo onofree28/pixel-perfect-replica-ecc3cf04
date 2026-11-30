@@ -302,20 +302,54 @@ ipcMain.handle('openrouter:login', async () => {
 });
 
 ipcMain.on('provider:cancel', (_event, id) => providerRequests.get(String(id))?.abort());
-ipcMain.handle('assets:search-stock', async (_event, rawQuery) => {
-  const query = String(rawQuery || '').trim().slice(0, 180);
-  if (query.length < 2) throw new Error('Digite pelo menos dois termos para buscar uma imagem.');
-  const params = new URLSearchParams({ q: query, license_type: 'commercial', aspect_ratio: 'wide', size: 'large', page_size: '12' });
-  const response = await fetch(`https://api.openverse.org/v1/images/?${params}`, { headers: { Accept: 'application/json', 'User-Agent': 'LovableChatAssistantDesktop/0.2 (openverse image search)' } });
-  if (!response.ok) throw new Error(`A busca de imagens respondeu com erro ${response.status}.`);
-  const payload = await response.json();
-  return (Array.isArray(payload.results) ? payload.results : []).slice(0, 12).map(item => ({
+function normalizeOpenverseImage(item) {
+  const image = {
     id: String(item.id || ''), title: String(item.title || 'Imagem sem título').slice(0, 300),
-    creator: String(item.creator || 'Autor não informado').slice(0, 200), license: String(item.license || ''),
+    creator: String(item.creator || 'Autor não informado').slice(0, 200), license: String(item.license || '').toLowerCase(),
     licenseVersion: String(item.license_version || ''), licenseUrl: String(item.license_url || ''),
     url: String(item.url || ''), thumbnail: String(item.thumbnail || ''), sourceUrl: /^https:\/\//i.test(String(item.foreign_landing_url || '')) ? String(item.foreign_landing_url) : '',
     attribution: String(item.attribution || '').slice(0, 1000), width: Number(item.width) || 0, height: Number(item.height) || 0
-  })).filter(item => item.id && /^(cc0|pdm|by|by-sa|by-nd)$/i.test(item.license) && /^https:\/\//i.test(item.url) && /^https:\/\//i.test(item.sourceUrl) && /^https:\/\//i.test(item.licenseUrl) && new URL(item.licenseUrl).hostname === 'creativecommons.org');
+  };
+  if (!image.id || !/^(cc0|pdm|by|by-sa|by-nd)$/i.test(image.license) || !/^https:\/\//i.test(image.url) || !/^https:\/\//i.test(image.sourceUrl) || !/^https:\/\//i.test(image.licenseUrl)) return null;
+  try { if (new URL(image.licenseUrl).hostname !== 'creativecommons.org') return null; } catch { return null; }
+  return image;
+}
+
+function simplifyOpenverseQuery(query) {
+  const stopWords = new Set(['a', 'an', 'and', 'background', 'beautiful', 'cinematic', 'for', 'from', 'high', 'hero', 'horizontal', 'image', 'large', 'modern', 'photo', 'photograph', 'professional', 'the', 'wide', 'with']);
+  const normalized = query.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const words = normalized.match(/[a-z0-9]{3,}/g) || [];
+  return [...new Set(words.filter(word => !stopWords.has(word)))].slice(0, 3).join(' ');
+}
+
+ipcMain.handle('assets:search-stock', async (_event, rawQuery) => {
+  const query = String(rawQuery || '').trim().slice(0, 180);
+  if (query.length < 2) throw new Error('Digite pelo menos dois termos para buscar uma imagem.');
+  const broadQuery = simplifyOpenverseQuery(query);
+  const searches = [
+    { query, filters: { aspect_ratio: 'wide', size: 'large' } },
+    { query, filters: {} },
+    ...(broadQuery.length >= 2 && broadQuery.toLowerCase() !== query.toLowerCase() ? [{ query: broadQuery, filters: {} }] : [])
+  ];
+  const headers = { Accept: 'application/json', 'User-Agent': 'LovableChatAssistantDesktop/0.2 (openverse image search)' };
+  let lastError;
+  let responseCount = 0;
+  for (const search of searches) {
+    const params = new URLSearchParams({ q: search.query, license_type: 'commercial', page_size: '20', ...search.filters });
+    try {
+      const response = await fetch(`https://api.openverse.org/v1/images/?${params}`, { headers, signal: AbortSignal.timeout(12000) });
+      if (!response.ok) { lastError = `Openverse respondeu com erro ${response.status}.`; continue; }
+      const payload = await response.json();
+      const rawResults = Array.isArray(payload.results) ? payload.results : [];
+      responseCount += rawResults.length;
+      const candidates = rawResults.map(normalizeOpenverseImage).filter(Boolean);
+      if (candidates.length) return candidates.slice(0, 12);
+    } catch (error) {
+      lastError = error.name === 'TimeoutError' ? 'A busca de imagens excedeu o tempo limite.' : 'Não foi possível conectar ao Openverse.';
+    }
+  }
+  if (!responseCount && lastError) throw new Error(lastError);
+  return [];
 });
 ipcMain.handle('assets:download-stock', async (_event, rawUrl) => {
   let url;
