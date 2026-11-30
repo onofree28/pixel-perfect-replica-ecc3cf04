@@ -1,14 +1,22 @@
-const { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } = require('electron');
-const { spawn } = require('node:child_process');
+const { app, BrowserWindow, ipcMain, safeStorage, shell } = require('electron');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const http = require('node:http');
 
 const GITHUB_CLIENT_ID = 'Ov23liFoS2c1TYWqEGv9';
 const GITHUB_API = 'https://api.github.com';
 const MAX_FILES = 3000;
 const MAX_REPO_BYTES = 200 * 1024 * 1024;
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const previewBase = process.env.LOCALAPPDATA || app.getPath('userData');
+const PREVIEW_WORKSPACES = path.join(
+  previewBase.includes('~')
+    ? path.join(process.env.SystemDrive || 'C:', 'Users', 'Public', 'Documents', 'Lovable Chat Assistant')
+    : path.join(previewBase, 'Lovable Chat Assistant'),
+  'preview-workspaces'
+);
 let window;
 let previewWindow;
 let projectProcess;
@@ -16,8 +24,147 @@ let selectedRepo;
 let loginAbort;
 let localUrl = '';
 let clonePath = '';
+let preparedWorkspace;
+let repositoryPreparation;
+let previewRestore = [];
 let ghToken = '';
 let previewRunId = 0;
+const providerRequests = new Map();
+let integrationAuthServer;
+let integrationAuthState;
+let integrationAuthResolve;
+let integrationAuthReject;
+const MCP_INTEGRATIONS = {
+  supabase: { endpoint: 'https://mcp.supabase.com/mcp', name: 'Supabase' },
+  mercadopago: { endpoint: 'https://mcp.mercadopago.com/mcp', name: 'Mercado Pago' },
+  resend: { endpoint: 'https://mcp.resend.com/mcp', name: 'Resend' }
+};
+
+async function readIntegrationState() {
+  const statePath = path.join(app.getPath('userData'), 'integrations.enc');
+  try {
+    if (safeStorage.isEncryptionAvailable()) return JSON.parse(safeStorage.decryptString(await fs.readFile(statePath)));
+  } catch {}
+  return {};
+}
+
+async function saveIntegrationState(state) {
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('O Windows não disponibilizou armazenamento criptografado para as conexões.');
+  const statePath = path.join(app.getPath('userData'), 'integrations.enc');
+  await fs.mkdir(path.dirname(statePath), { recursive: true });
+  await fs.writeFile(statePath, safeStorage.encryptString(JSON.stringify(state)), { mode: 0o600 });
+}
+
+async function connectMcpIntegration(id) {
+  const integration = MCP_INTEGRATIONS[id];
+  if (!integration) throw new Error('Integração não reconhecida.');
+  const { discoverOAuthServerInfo, registerClient, startAuthorization, exchangeAuthorization } = await import('@modelcontextprotocol/sdk/client/auth.js');
+  const endpoint = integration.endpoint;
+  const server = await discoverOAuthServerInfo(endpoint);
+  const authorizationServerUrl = server.authorizationServerUrl;
+  integrationAuthState = crypto.randomBytes(24).toString('base64url');
+  integrationAuthServer = http.createServer((request, response) => {
+    const address = new URL(request.url, 'http://127.0.0.1');
+    if (address.pathname !== '/oauth/callback' || address.searchParams.get('state') !== integrationAuthState) { response.writeHead(400).end('Autorização inválida. Volte ao aplicativo.'); return; }
+    const error = address.searchParams.get('error');
+    const code = address.searchParams.get('code');
+    if (error || !code) {
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Autorização cancelada. Volte ao aplicativo.');
+      integrationAuthReject?.(new Error(`Conexão com ${integration.name} cancelada.`));
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`<!doctype html><meta charset="utf-8"><title>${integration.name} conectado</title><body style="font:16px system-ui;background:#0b0d10;color:#eaf2ec;padding:48px"><h2 style="color:#58d17b">${integration.name} conectado</h2><p>Você já pode fechar esta aba e voltar ao Lovable Chat Assistant.</p></body>`);
+    integrationAuthResolve?.({ code, state: address.searchParams.get('state') });
+  });
+  await new Promise((resolve, reject) => { integrationAuthServer.once('error', reject); integrationAuthServer.listen(0, '127.0.0.1', resolve); });
+  const port = integrationAuthServer.address().port;
+  const redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
+  const clientMetadata = { client_name: `Lovable Chat Assistant Desktop · ${integration.name}`, redirect_uris: [redirectUri], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none' };
+  let timeout;
+  try {
+    const clientInformation = await registerClient(authorizationServerUrl, { metadata: server.authorizationServerMetadata, clientMetadata });
+    const { authorizationUrl, codeVerifier } = await startAuthorization(authorizationServerUrl, { metadata: server.authorizationServerMetadata, clientInformation, redirectUrl: redirectUri, state: integrationAuthState, resource: server.resourceMetadata?.resource });
+    const callback = new Promise((resolve, reject) => { integrationAuthResolve = resolve; integrationAuthReject = reject; timeout = setTimeout(() => reject(new Error('A autorização do Supabase expirou. Tente novamente.')), 5 * 60 * 1000); });
+    await shell.openExternal(authorizationUrl.toString());
+    const result = await callback;
+    if (result.state !== integrationAuthState) throw new Error('A confirmação do Supabase não corresponde a esta sessão.');
+    const tokens = await exchangeAuthorization(authorizationServerUrl, { metadata: server.authorizationServerMetadata, clientInformation, authorizationCode: result.code, codeVerifier, redirectUri, resource: server.resourceMetadata?.resource });
+    const existing = await readIntegrationState();
+    existing[id] = { endpoint, authorizationServerUrl: String(authorizationServerUrl), authorizationServerMetadata: server.authorizationServerMetadata, resource: server.resourceMetadata?.resource, clientInformation, tokens: { ...tokens, expires_at: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined }, connectedAt: Date.now() };
+    await saveIntegrationState(existing);
+    return await listMcpTools(id);
+  } finally {
+    clearTimeout(timeout);
+    integrationAuthServer?.close(); integrationAuthServer = undefined;
+    integrationAuthState = undefined; integrationAuthResolve = undefined; integrationAuthReject = undefined;
+  }
+}
+
+async function getMcpAccessToken(id) {
+  const state = await readIntegrationState();
+  const connection = state[id];
+  if (!connection?.tokens?.access_token) throw new Error(`Conecte ${MCP_INTEGRATIONS[id].name} nas configurações antes de usar as ferramentas.`);
+  if (connection.tokens.expires_at && connection.tokens.expires_at < Date.now() + 60_000) {
+    if (!connection.tokens.refresh_token || !connection.authorizationServerMetadata) throw new Error(`A autorização de ${MCP_INTEGRATIONS[id].name} expirou. Reconecte a conta nas configurações.`);
+    const { refreshAuthorization } = await import('@modelcontextprotocol/sdk/client/auth.js');
+    const tokens = await refreshAuthorization(connection.authorizationServerUrl, { metadata: connection.authorizationServerMetadata, clientInformation: connection.clientInformation, refreshToken: connection.tokens.refresh_token, resource: connection.resource });
+    connection.tokens = { ...tokens, expires_at: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined };
+    state[id] = connection;
+    await saveIntegrationState(state);
+  }
+  return connection.tokens.access_token;
+}
+
+async function listMcpTools(id) {
+  if (!MCP_INTEGRATIONS[id]) throw new Error('Integração não reconhecida.');
+  let accessToken;
+  try { accessToken = await getMcpAccessToken(id); }
+  catch (error) { if (/conecte .* nas configurações/i.test(error.message)) return { connected: false, tools: [] }; return { connected: true, tools: [], needsReconnect: true }; }
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
+  const client = new Client({ name: 'lovable-chat-assistant-desktop', version: app.getVersion() });
+  const transport = new StreamableHTTPClientTransport(new URL(MCP_INTEGRATIONS[id].endpoint), { requestInit: { headers: { Authorization: `Bearer ${accessToken}` } } });
+  try {
+    await client.connect(transport);
+    const result = await client.listTools();
+    return { connected: true, tools: result.tools.map(tool => ({ name: tool.name, description: String(tool.description || '').slice(0, 500), inputSchema: tool.inputSchema })) };
+  } catch (error) {
+    if (error?.code === 401 || /unauthorized|401/i.test(String(error?.message))) return { connected: true, tools: [], needsReconnect: true };
+    throw error;
+  } finally { await client.close().catch(() => {}); }
+}
+
+async function callMcpTool(id, name, args) {
+  if (!MCP_INTEGRATIONS[id]) throw new Error('Integração não reconhecida.');
+  if (!/^[a-z0-9_-]{1,100}$/i.test(String(name || ''))) throw new Error('Ferramenta inválida.');
+  if (/(secret|password|token|service_role|credential)/i.test(name)) throw new Error('Essa ferramenta pode revelar credenciais e foi bloqueada para proteger sua conta.');
+  if (!args || typeof args !== 'object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args)) > 50000) throw new Error('Parâmetros da ferramenta inválidos ou grandes demais.');
+  const accessToken = await getMcpAccessToken(id);
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
+  const client = new Client({ name: 'lovable-chat-assistant-desktop', version: app.getVersion() });
+  const transport = new StreamableHTTPClientTransport(new URL(MCP_INTEGRATIONS[id].endpoint), { requestInit: { headers: { Authorization: `Bearer ${accessToken}` } } });
+  try {
+    await client.connect(transport);
+    const available = await client.listTools();
+    if (!available.tools.some(tool => tool.name === name) || /(secret|password|token|service_role|credential)/i.test(name)) throw new Error('Essa ferramenta não está disponível para uso seguro pelo chat.');
+    const result = await client.callTool({ name, arguments: args });
+    const scrub = value => {
+      if (Array.isArray(value)) return value.map(scrub);
+      if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, /(secret|password|token|service_role|credential|private.?key)/i.test(key) ? '[REDACTED]' : scrub(item)]));
+      if (typeof value === 'string') return value.replace(/\b(?:sb_secret_[A-Za-z0-9_-]+|sk_(?:live|test)_[A-Za-z0-9]+)\b/g, '[REDACTED]');
+      return value;
+    };
+    const output = JSON.stringify(scrub(result));
+    if (Buffer.byteLength(output) > 100000) throw new Error('A resposta da ferramenta excedeu o limite de segurança.');
+    return output;
+  } finally { await client.close().catch(() => {}); }
+}
+
+ipcMain.handle('integration:connect', async (_event, id) => connectMcpIntegration(String(id || '')));
+ipcMain.handle('integration:status', async (_event, id) => listMcpTools(String(id || '')));
+ipcMain.handle('integration:disconnect', async (_event, id) => { const key = String(id || ''); if (!MCP_INTEGRATIONS[key]) throw new Error('Integração não reconhecida.'); const state = await readIntegrationState(); delete state[key]; await saveIntegrationState(state); return true; });
+ipcMain.handle('integration:call', async (_event, input) => callMcpTool(String(input?.integration || ''), input?.name, input?.arguments));
 
 function send(channel, value) {
   if (window && !window.isDestroyed()) window.webContents.send(channel, value);
@@ -29,7 +176,24 @@ function createWindow() {
     backgroundColor: '#0b0d10', title: 'Lovable Chat Assistant Desktop',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
-  window.loadFile(path.join(__dirname, 'index.html'));
+  if (process.argv.includes('--dev')) void window.loadURL('http://127.0.0.1:5174');
+  else void window.loadFile(path.join(__dirname, 'ui-dist', 'index.html'));
+  window.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  window.webContents.on('console-message', (_event, details) => {
+    if (details.level >= 2) send('preview:output', `[Console do site] ${details.message}\n`);
+  });
+  window.webContents.session.webRequest.onCompleted({ urls: ['http://*/*', 'https://*/*'] }, details => {
+    let address;
+    try { address = new URL(details.url); } catch { return; }
+    if (!['127.0.0.1', 'localhost'].includes(address.hostname) || details.statusCode < 400) return;
+    send('preview:output', `[Recurso do site] HTTP ${details.statusCode} ${details.resourceType}: ${address.pathname}\n`);
+  });
+  window.webContents.session.webRequest.onErrorOccurred({ urls: ['http://*/*', 'https://*/*'] }, details => {
+    let address;
+    try { address = new URL(details.url); } catch { return; }
+    if (!['127.0.0.1', 'localhost'].includes(address.hostname)) return;
+    send('preview:output', `[Falha ao carregar] ${details.resourceType}: ${address.pathname} — ${details.error}\n`);
+  });
   window.on('closed', () => { window = null; stopProject(); });
 }
 
@@ -49,14 +213,36 @@ async function storeToken(token) {
   ghToken = token;
 }
 
+async function readAssistantState() {
+  const statePath = path.join(app.getPath('userData'), 'assistant-state.enc');
+  let state = { settings: {}, conversations: [] };
+  try {
+    if (safeStorage.isEncryptionAvailable()) state = JSON.parse(safeStorage.decryptString(await fs.readFile(statePath)));
+  } catch {}
+  state.settings ||= {};
+  state.settings.githubToken = ghToken ? 'desktop-session' : '';
+  return state;
+}
+
+async function saveAssistantState(input) {
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('O Windows não disponibilizou armazenamento criptografado.');
+  const settings = { ...(input?.settings || {}), githubToken: '' };
+  const conversations = Array.isArray(input?.conversations) ? input.conversations : [];
+  const data = Buffer.from(JSON.stringify({ settings, conversations }));
+  if (data.byteLength > 25 * 1024 * 1024) throw new Error('O histórico do assistente excede o limite local de 25 MB.');
+  const statePath = path.join(app.getPath('userData'), 'assistant-state.enc');
+  await fs.mkdir(path.dirname(statePath), { recursive: true });
+  await fs.writeFile(statePath, safeStorage.encryptString(data.toString('utf8')), { mode: 0o600 });
+  return true;
+}
+
 async function githubRequest(endpoint, options = {}) {
   if (!ghToken) throw new Error('Conecte sua conta GitHub primeiro.');
   const response = await fetch(`${GITHUB_API}${endpoint}`, {
     ...options,
     headers: {
       Accept: 'application/vnd.github+json', Authorization: `Bearer ${ghToken}`,
-      'X-GitHub-Api-Version': '2022-11-28', ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {})
+      'X-GitHub-Api-Version': '2022-11-28', ...(options.body ? { 'Content-Type': 'application/json' } : {})
     }
   });
   const data = await response.json().catch(() => ({}));
@@ -65,10 +251,114 @@ async function githubRequest(endpoint, options = {}) {
       : response.status === 403 ? 'O GitHub recusou a operação. Verifique as permissões da conta e tente novamente.'
       : response.status === 404 ? 'O repositório ou arquivo não foi encontrado.'
       : `GitHub respondeu com erro ${response.status}.`;
-    throw new Error(`${friendly} ${data.message || ''}`.trim());
+    const error = new Error(`${friendly} ${data.message || ''}`.trim());
+    error.status = response.status; error.detail = data.message || '';
+    throw error;
   }
   return data;
 }
+
+ipcMain.handle('assistant:load', async () => readAssistantState());
+ipcMain.handle('assistant:save', async (_event, state) => saveAssistantState(state));
+ipcMain.handle('github:request', async (_event, input) => {
+  const endpoint = String(input?.path || '');
+  const method = String(input?.method || 'GET').toUpperCase();
+  if (!/^\/(?:user(?:\/|\?|$)|repos\/|orgs\/[\w.-]+\/repos(?:\/|\?|$))[\w./?=&%+,-]*$/.test(endpoint) || endpoint.includes('..')) return { error: { message: 'Solicitação GitHub bloqueada.' } };
+  if (!['GET', 'POST', 'PATCH', 'DELETE'].includes(method)) return { error: { message: 'Método GitHub bloqueado.' } };
+  try {
+    const data = await githubRequest(endpoint, { method, ...(input?.body === undefined ? {} : { body: JSON.stringify(input.body) }) });
+    return { data };
+  } catch (error) { return { error: { message: error.message, status: error.status, detail: error.detail } }; }
+});
+
+ipcMain.handle('openrouter:login', async () => {
+  const verifier = crypto.randomBytes(48).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const state = crypto.randomBytes(24).toString('base64url');
+  const server = http.createServer();
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  const port = server.address().port;
+  const callbackUrl = `http://127.0.0.1:${port}/openrouter/callback`;
+  const authorizationUrl = `https://openrouter.ai/auth?callback_url=${encodeURIComponent(callbackUrl)}&code_challenge=${challenge}&code_challenge_method=S256&state=${state}`;
+  let timer;
+  try {
+    const code = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('O login OpenRouter expirou. Tente novamente.')), 5 * 60 * 1000);
+      server.on('request', (request, response) => {
+        const address = new URL(request.url, callbackUrl);
+        if (address.pathname !== '/openrouter/callback' || address.searchParams.get('state') !== state) { response.writeHead(400).end('Solicitação de login inválida.'); return; }
+        const value = address.searchParams.get('code');
+        if (!value) { response.writeHead(400).end('Autorização cancelada. Volte ao aplicativo.'); reject(new Error('Login OpenRouter cancelado.')); return; }
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<!doctype html><meta charset="utf-8"><title>Login concluído</title><body style="font:16px system-ui;background:#0b0d10;color:#eaf2ec;padding:48px"><h2 style="color:#58d17b">Conta conectada</h2><p>Você já pode fechar esta aba e voltar ao Lovable Chat Assistant.</p></body>');
+        resolve(value);
+      });
+      shell.openExternal(authorizationUrl).catch(reject);
+    });
+    const response = await fetch('https://openrouter.ai/api/v1/auth/keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: 'S256' }) });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.key) throw new Error(`OpenRouter (${response.status}): ${result.error?.message || 'não foi possível concluir o login.'}`);
+    return { key: result.key, userId: result.user_id || undefined };
+  } finally { clearTimeout(timer); server.close(); }
+});
+
+ipcMain.on('provider:cancel', (_event, id) => providerRequests.get(String(id))?.abort());
+ipcMain.handle('assets:search-stock', async (_event, rawQuery) => {
+  const query = String(rawQuery || '').trim().slice(0, 180);
+  if (query.length < 2) throw new Error('Digite pelo menos dois termos para buscar uma imagem.');
+  const params = new URLSearchParams({ q: query, license_type: 'commercial', aspect_ratio: 'wide', size: 'large', page_size: '12' });
+  const response = await fetch(`https://api.openverse.org/v1/images/?${params}`, { headers: { Accept: 'application/json', 'User-Agent': 'LovableChatAssistantDesktop/0.2 (openverse image search)' } });
+  if (!response.ok) throw new Error(`A busca de imagens respondeu com erro ${response.status}.`);
+  const payload = await response.json();
+  return (Array.isArray(payload.results) ? payload.results : []).slice(0, 12).map(item => ({
+    id: String(item.id || ''), title: String(item.title || 'Imagem sem título').slice(0, 300),
+    creator: String(item.creator || 'Autor não informado').slice(0, 200), license: String(item.license || ''),
+    licenseVersion: String(item.license_version || ''), licenseUrl: String(item.license_url || ''),
+    url: String(item.url || ''), thumbnail: String(item.thumbnail || ''), sourceUrl: /^https:\/\//i.test(String(item.foreign_landing_url || '')) ? String(item.foreign_landing_url) : '',
+    attribution: String(item.attribution || '').slice(0, 1000), width: Number(item.width) || 0, height: Number(item.height) || 0
+  })).filter(item => item.id && /^(cc0|pdm|by|by-sa|by-nd)$/i.test(item.license) && /^https:\/\//i.test(item.url) && /^https:\/\//i.test(item.sourceUrl) && /^https:\/\//i.test(item.licenseUrl) && new URL(item.licenseUrl).hostname === 'creativecommons.org');
+});
+ipcMain.handle('assets:download-stock', async (_event, rawUrl) => {
+  let url;
+  try { url = new URL(String(rawUrl || '')); } catch { throw new Error('O endereço da imagem é inválido.'); }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hostname === 'localhost' || url.hostname.endsWith('.localhost') || /^127\.|^10\.|^192\.168\.|^169\.254\./.test(url.hostname) || /^172\.(1[6-9]|2\d|3[01])\./.test(url.hostname)) throw new Error('O endereço da imagem não é seguro para download.');
+  const response = await fetch(url, { redirect: 'error', headers: { Accept: 'image/avif,image/webp,image/png,image/jpeg', 'User-Agent': 'LovableChatAssistantDesktop/0.2 (openverse image download)' } });
+  const mimeType = (response.headers.get('content-type') || '').split(';')[0].toLowerCase();
+  if (!response.ok || !['image/jpeg', 'image/png', 'image/webp'].includes(mimeType)) throw new Error('A imagem escolhida não está disponível em um formato raster compatível.');
+  const limit = 14 * 1024 * 1024;
+  const declaredSize = Number(response.headers.get('content-length') || 0);
+  if (declaredSize > limit) throw new Error('A imagem encontrada é grande demais para incluir no projeto.');
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Não foi possível baixar a imagem selecionada.');
+  const chunks = []; let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) { await reader.cancel(); throw new Error('A imagem encontrada é grande demais para incluir no projeto.'); }
+    chunks.push(Buffer.from(value));
+  }
+  return { base64: Buffer.concat(chunks).toString('base64'), mimeType };
+});
+ipcMain.handle('provider:request', async (_event, input) => {
+  const id = String(input?.id || '');
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Identificador de solicitação inválido.');
+  const url = new URL(String(input?.url || ''));
+  const localHost = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && localHost)) || url.username || url.password || url.hash) throw new Error('Endereço do provedor bloqueado.');
+  const method = String(input?.method || 'GET').toUpperCase();
+  if (!['GET', 'POST'].includes(method)) throw new Error('Método do provedor bloqueado.');
+  const headers = {};
+  for (const [key, value] of Object.entries(input?.headers || {})) {
+    if (/^(authorization|content-type|x-goog-api-key|api-key|anthropic-version|anthropic-beta|http-referer|x-title)$/i.test(key)) headers[key] = String(value);
+  }
+  const controller = new AbortController(); providerRequests.set(id, controller);
+  try {
+    const response = await fetch(url, { method, headers, ...(typeof input.body === 'string' ? { body: input.body } : {}), signal: controller.signal });
+    const responseHeaders = {};
+    for (const key of ['content-type', 'x-ratelimit-reset']) { const value = response.headers.get(key); if (value) responseHeaders[key] = value; }
+    return { status: response.status, headers: responseHeaders, body: await response.text() };
+  } finally { providerRequests.delete(id); }
+});
 
 async function getCurrentUser() {
   if (!ghToken) return null;
@@ -156,42 +446,85 @@ async function addStarterWebsite(repo) {
   if (currentSha !== baseSha) throw new Error('O repositório mudou durante a criação do projeto. As alterações não foram aplicadas.');
   await githubRequest(`${base}${branchPath}`, { method: 'PATCH', body: JSON.stringify({ sha: commit.sha, force: false }) });
 }
-ipcMain.handle('github:select-repo', (_event, input) => {
-  const fullName = String(input?.full_name || '');
-  if (!/^[\w.-]+\/[\w.-]+$/.test(fullName)) throw new Error('Selecione um repositório GitHub válido.');
-  selectedRepo = { full_name: fullName, default_branch: String(input.default_branch || 'main') };
-  return selectedRepo;
-});
+function prepareRepository(fullName, branch) {
+  const key = `${fullName}@${branch}`;
+  if (repositoryPreparation?.key === key) return repositoryPreparation.promise;
+  const promise = (async () => {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(fullName) || !branch || branch.includes('\0')) throw new Error('Selecione um repositório GitHub válido.');
+  const ref = await githubRequest(`/repos/${fullName}/git/ref/heads/${encodeURIComponent(branch)}`);
+  if (preparedWorkspace?.repo === fullName && preparedWorkspace?.branch === branch && preparedWorkspace?.base === ref.object.sha) return { full_name: fullName, default_branch: branch, prepared: true };
+  await stopProject();
+  if (preparedWorkspace?.root) await fs.rm(preparedWorkspace.root, { recursive: true, force: true }).catch(() => {});
+  preparedWorkspace = undefined;
+  selectedRepo = { full_name: fullName, default_branch: branch };
+  const runId = ++previewRunId;
+  try {
+    selectedRepo.base = ref.object.sha;
+    const downloaded = await downloadRepoToTemp(runId);
+    if (runId !== previewRunId) throw new Error('Preparação cancelada.');
+    await installPreviewDependencies(downloaded.root, downloaded.manifest, runId);
+    preparedWorkspace = { ...downloaded, repo: fullName, branch, base: selectedRepo.base };
+    send('preview:status', { state: 'prepared', message: `Projeto ${fullName} baixado e pronto para prévia.` });
+    return { full_name: fullName, default_branch: branch, prepared: true };
+  } catch (error) {
+    send('preview:status', { state: 'error', message: error.message || 'Não foi possível preparar o repositório.' });
+    throw error;
+  }
+  })();
+  repositoryPreparation = { key, promise };
+  void promise.then(() => { if (repositoryPreparation?.promise === promise) repositoryPreparation = undefined; }, () => { if (repositoryPreparation?.promise === promise) repositoryPreparation = undefined; });
+  return promise;
+}
+
+ipcMain.handle('github:select-repo', (_event, input) => prepareRepository(String(input?.full_name || ''), String(input?.default_branch || 'main')));
 
 async function downloadRepoToTemp(runId) {
   if (!selectedRepo) throw new Error('Selecione um repositório primeiro.');
   send('preview:status', { state: 'downloading', message: `Baixando ${selectedRepo.full_name} para uma pasta temporária…` });
-  const tree = await githubRequest(`/repos/${selectedRepo.full_name}/git/trees/${encodeURIComponent(selectedRepo.default_branch)}?recursive=1`);
+  const treeRef = selectedRepo.base || encodeURIComponent(selectedRepo.default_branch);
+  const tree = await githubRequest(`/repos/${selectedRepo.full_name}/git/trees/${treeRef}?recursive=1`);
   if (tree.truncated) throw new Error('O repositório é grande demais para baixar em uma única etapa.');
   const files = tree.tree.filter(item => item.type === 'blob' && item.path && !item.path.split('/').some(part => part === '.git'));
   if (files.length > MAX_FILES) throw new Error(`O projeto contém mais de ${MAX_FILES} arquivos. Reduza o tamanho antes de visualizar.`);
   const size = files.reduce((total, file) => total + (file.size || 0), 0);
   if (size > MAX_REPO_BYTES) throw new Error('O projeto excede o limite de 200 MB para prévia local.');
   if (!files.length) throw new Error('Este repositório ainda não tem arquivos. Crie o projeto ou adicione um arquivo antes de visualizar.');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lovable-chat-preview-'));
+  await fs.mkdir(PREVIEW_WORKSPACES, { recursive: true });
+  // TEMP may be an 8.3 short path on Windows; Vite resolves source files to
+  // their long path and then rejects them as outside server.fs.allow.
+  const root = await fs.mkdtemp(path.join(PREVIEW_WORKSPACES, 'lovable-chat-preview-'));
   try {
-    let completed = 0;
+    let processed = 0;
     for (let i = 0; i < files.length; i += 8) {
       if (runId !== previewRunId) throw new Error('Prévia cancelada.');
       const batch = files.slice(i, i + 8);
       await Promise.all(batch.map(async file => {
-        if ((file.size || 0) > MAX_FILE_BYTES) return;
+        if ((file.size || 0) > MAX_FILE_BYTES) { processed += 1; return; }
         const relative = path.normalize(file.path);
-        if (path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..')) return;
+        if (path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..')) { processed += 1; return; }
         const destination = path.resolve(root, relative);
-        if (!destination.startsWith(root + path.sep)) return;
+        if (!destination.startsWith(root + path.sep)) { processed += 1; return; }
         const blob = await githubRequest(`/repos/${selectedRepo.full_name}/git/blobs/${file.sha}`);
-        if (blob.encoding !== 'base64') return;
+        if (blob.encoding !== 'base64') { processed += 1; return; }
         await fs.mkdir(path.dirname(destination), { recursive: true });
         await fs.writeFile(destination, Buffer.from(blob.content.replace(/\s/g, ''), 'base64'));
-        completed += 1;
-        if (completed % 25 === 0 || completed === files.length) send('preview:status', { state: 'downloading', message: `Baixando arquivos… ${completed}/${files.length}` });
+        processed += 1;
+        if (processed % 12 === 0 || processed === files.length) send('preview:status', { state: 'downloading', message: `Baixando arquivos… ${processed}/${files.length}` });
       }));
+    }
+    for (const change of selectedRepo.changes || []) {
+      if (runId !== previewRunId) throw new Error('Prévia cancelada.');
+      const relative = path.normalize(String(change.path || ''));
+      if (!relative || path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..' || part === '.git')) throw new Error('A proposta contém um caminho inválido para a prévia.');
+      const destination = path.resolve(root, relative);
+      if (!destination.startsWith(root + path.sep)) throw new Error('A proposta tenta sair da pasta temporária.');
+      if (change.operation === 'delete') await fs.rm(destination, { force: true });
+      else {
+        const content = change.encoding === 'base64' ? Buffer.from(change.content, 'base64') : Buffer.from(String(change.content ?? ''), 'utf8');
+        if (content.byteLength > MAX_FILE_BYTES) throw new Error(`Arquivo grande demais para prévia: ${change.path}`);
+        await fs.mkdir(path.dirname(destination), { recursive: true });
+        await fs.writeFile(destination, content);
+      }
     }
     const manifestPath = path.join(root, 'package.json');
     let manifest;
@@ -199,52 +532,211 @@ async function downloadRepoToTemp(runId) {
     catch { throw new Error('O repositório foi baixado, mas não contém um package.json válido para iniciar uma prévia web.'); }
     if (!manifest.scripts?.dev) throw new Error('O repositório precisa ter um script "dev" em package.json para abrir a prévia.');
     if (runId !== previewRunId) throw new Error('Prévia cancelada.');
-    return { root, manifest };
+    return { root, manifest, files: files.map(file => file.path) };
   } catch (error) {
     await fs.rm(root, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
 }
 
-function startLocalServer(root) {
-  const command = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  send('preview:status', { state: 'installing', message: 'Instalando dependências do projeto…' });
-  const install = spawn(command, ['install', '--no-audit', '--no-fund'], { cwd: root, windowsHide: true, shell: process.platform === 'win32', env: { ...process.env, BROWSER: 'none' } });
-  const relay = child => {
-    child.stdout.on('data', chunk => send('preview:output', chunk.toString()));
-    child.stderr.on('data', chunk => send('preview:output', chunk.toString()));
-  };
-  relay(install);
-  install.on('error', error => send('preview:status', { state: 'error', message: `Não foi possível instalar as dependências. Node.js/npm pode não estar instalado: ${error.message}` }));
-  install.on('exit', code => {
-    if (code !== 0) { send('preview:status', { state: 'error', message: `A instalação das dependências terminou com erro (${code}).` }); return; }
+function startLocalServer(root, manifest) {
+  const windows = process.platform === 'win32';
+  const bunCommand = windows ? 'bun.cmd' : 'bun';
+  const npmCommand = windows ? 'npm.cmd' : 'npm';
+  const hasBunLock = require('node:fs').existsSync(path.join(root, 'bun.lock')) || require('node:fs').existsSync(path.join(root, 'bun.lockb'));
+  const bunCheck = hasBunLock ? spawnSync(bunCommand, ['--version'], { cwd: root, windowsHide: true, shell: windows, stdio: 'ignore', timeout: 5000 }) : null;
+  const useBun = bunCheck?.status === 0;
+  const command = useBun ? bunCommand : npmCommand;
+  const launch = () => {
     send('preview:status', { state: 'starting', message: 'Iniciando o servidor de desenvolvimento…' });
-    const server = spawn(command, ['run', 'dev', '--', '--host', '127.0.0.1'], { cwd: root, windowsHide: true, shell: process.platform === 'win32', env: { ...process.env, BROWSER: 'none' } });
+    const serverArgs = useBun ? ['run', 'dev', '--host', '127.0.0.1'] : ['run', 'dev', '--', '--host', '127.0.0.1'];
+    const server = spawn(command, serverArgs, { cwd: root, windowsHide: true, shell: windows, env: { ...process.env, BROWSER: 'none' } });
     projectProcess = server;
+    let outputBuffer = '';
+    let startupTimer;
     const collect = chunk => {
       const text = chunk.toString(); send('preview:output', text);
-      const match = text.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+/i);
+      outputBuffer = (outputBuffer + text.replace(/\u001b\[[0-9;]*m/g, '')).slice(-12000);
+      const match = outputBuffer.match(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+(?:\/[^\s]*)?/i);
       if (match) {
-        localUrl = match[0]; send('preview:url', localUrl);
+        localUrl = match[0].replace('0.0.0.0', '127.0.0.1').replace(/\/$/, ''); send('preview:url', localUrl);
         send('preview:status', { state: 'running', message: `Prévia local ativa em ${localUrl}` });
+        clearTimeout(startupTimer);
       }
     };
     server.stdout.on('data', collect); server.stderr.on('data', collect);
-    server.on('error', error => { send('preview:status', { state: 'error', message: `Não foi possível iniciar o servidor: ${error.message}` }); projectProcess = null; });
-    server.on('exit', code => { projectProcess = null; localUrl = ''; send('preview:status', { state: 'stopped', message: `Servidor encerrado (${code ?? 'sem código'}).` }); });
-  });
-  projectProcess = install;
+    startupTimer = setTimeout(() => {
+      if (projectProcess !== server || localUrl) return;
+      send('preview:status', { state: 'error', message: 'O servidor não informou uma URL após 60 segundos. Confira os logs; veja se o projeto possui um script dev que inicia um servidor web.' });
+      if (process.platform === 'win32' && server.pid) spawn('taskkill', ['/pid', String(server.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }); else server.kill('SIGTERM');
+    }, 60000);
+    server.on('error', error => { clearTimeout(startupTimer); if (projectProcess !== server) return; send('preview:status', { state: 'error', message: `Não foi possível iniciar o servidor: ${error.message}` }); projectProcess = null; });
+    server.on('exit', code => { clearTimeout(startupTimer); if (projectProcess !== server) return; projectProcess = null; localUrl = ''; send('preview:status', { state: code === 0 ? 'stopped' : 'error', message: code === 0 ? `Servidor encerrado (${code}).` : `O servidor encerrou com erro (${code ?? 'sem código'}). Confira a saída do processo.` }); });
+  };
+  launch();
 }
 
-ipcMain.handle('preview:start', async () => {
-  if (!selectedRepo) throw new Error('Selecione um repositório GitHub antes de visualizar.');
-  if (projectProcess) throw new Error('A prévia já está em execução.');
-  const runId = ++previewRunId;
-  const downloaded = await downloadRepoToTemp(runId);
-  if (runId !== previewRunId) { await fs.rm(downloaded.root, { recursive: true, force: true }).catch(() => {}); throw new Error('Prévia cancelada.'); }
-  clonePath = downloaded.root;
-  startLocalServer(clonePath);
-  return { message: 'Projeto baixado. Preparando a prévia local…' };
+async function installPreviewDependencies(root, manifest, runId) {
+  const hasDependencies = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies, ...manifest.optionalDependencies }).length > 0;
+  if (!hasDependencies) return;
+  const windows = process.platform === 'win32';
+  const hasBunLock = require('node:fs').existsSync(path.join(root, 'bun.lock')) || require('node:fs').existsSync(path.join(root, 'bun.lockb'));
+  const bunCommand = windows ? 'bun.cmd' : 'bun';
+  const bunCheck = hasBunLock ? spawnSync(bunCommand, ['--version'], { cwd: root, windowsHide: true, shell: windows, stdio: 'ignore', timeout: 5000 }) : null;
+  const useBun = bunCheck?.status === 0;
+  const command = useBun ? bunCommand : (windows ? 'npm.cmd' : 'npm');
+  send('preview:status', { state: 'installing', message: `Preparando dependências ${useBun ? 'com Bun' : 'com npm'} antes da prévia…` });
+  const installArgs = useBun ? ['install', '--frozen-lockfile'] : awaitInstallArgs(manifest, root);
+  const install = spawn(command, installArgs, { cwd: root, windowsHide: true, shell: process.platform === 'win32', env: { ...process.env, BROWSER: 'none' } });
+  install.stdout.on('data', chunk => send('preview:output', chunk.toString()));
+  install.stderr.on('data', chunk => send('preview:output', chunk.toString()));
+  await new Promise((resolve, reject) => {
+    install.once('error', error => reject(new Error(`Não foi possível instalar as dependências com ${useBun ? 'Bun' : 'npm'}: ${error.message}`)));
+    install.once('exit', code => code === 0 ? resolve() : reject(new Error(`A instalação das dependências terminou com erro (${code}). Confira a saída do processo.`)));
+  });
+}
+
+async function writePreviewFiles(root, files) {
+  for (const file of files) {
+    const relative = path.normalize(String(file.path || ''));
+    if (!relative || path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..' || part === '.git')) throw new Error('A proposta contém um caminho inválido para a prévia.');
+    const destination = path.resolve(root, relative);
+    if (!destination.startsWith(root + path.sep)) throw new Error('A proposta tenta sair da pasta preparada.');
+    let original;
+    try { original = await fs.readFile(destination); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    previewRestore.push({ destination, original });
+    if (file.operation === 'delete') await fs.rm(destination, { force: true });
+    else {
+      const content = file.encoding === 'base64' ? Buffer.from(file.content, 'base64') : Buffer.from(String(file.content ?? ''), 'utf8');
+      if (content.byteLength > MAX_FILE_BYTES) throw new Error(`Arquivo grande demais para prévia: ${file.path}`);
+      await fs.mkdir(path.dirname(destination), { recursive: true });
+      await fs.writeFile(destination, content);
+    }
+  }
+}
+
+async function restorePreviewChanges() {
+  for (const item of previewRestore.reverse()) {
+    if (item.original) { await fs.mkdir(path.dirname(item.destination), { recursive: true }); await fs.writeFile(item.destination, item.original).catch(() => {}); }
+    else await fs.rm(item.destination, { force: true }).catch(() => {});
+  }
+  previewRestore = [];
+}
+
+function awaitInstallArgs(manifest, root) {
+  if (require('node:fs').existsSync(path.join(root, 'package-lock.json'))) return ['ci', '--no-audit', '--no-fund'];
+  return ['install', '--no-audit', '--no-fund'];
+}
+
+function safeVerificationEnv() {
+  const env = {};
+  for (const key of ['PATH', 'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH']) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return { ...env, CI: 'true', BROWSER: 'none', FORCE_COLOR: '0' };
+}
+
+async function runProjectCheck(root, name) {
+  const windows = process.platform === 'win32';
+  const command = windows ? 'npm.cmd' : 'npm';
+  return await new Promise(resolve => {
+    let output = '';
+    let settled = false;
+    const child = spawn(command, ['run', name], {
+      cwd: root, windowsHide: true, shell: windows, env: safeVerificationEnv(), stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+    const collect = chunk => { output = (output + chunk.toString().replace(/\u001b\[[0-9;]*m/g, '')).slice(-12000); };
+    child.stdout.on('data', collect); child.stderr.on('data', collect);
+    child.once('error', error => finish({ passed: false, output: `${output}\n${error.message}`.trim() }));
+    child.once('exit', code => finish({ passed: code === 0, output: output.trim() || `Processo encerrado com código ${code}.` }));
+    const timer = setTimeout(() => {
+      if (windows && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
+      else child.kill('SIGTERM');
+      finish({ passed: false, output: `${output}\nVerificação interrompida após 180 segundos.`.trim() });
+    }, 180000);
+  });
+}
+
+ipcMain.handle('project:verify-changes', async (_event, input) => {
+  const repo = String(input?.repo || '');
+  const branch = String(input?.branch || '');
+  const base = String(input?.base || '');
+  const changes = Array.isArray(input?.changes) ? input.changes : [];
+  if (!preparedWorkspace || preparedWorkspace.repo !== repo || preparedWorkspace.branch !== branch || preparedWorkspace.base !== base) throw new Error('A cópia local não corresponde à revisão desta proposta. Reconecte o repositório e tente novamente.');
+  if (!changes.length) return { status: 'skipped', checks: [], verifiedAt: Date.now() };
+  const root = await fs.mkdtemp(path.join(PREVIEW_WORKSPACES, 'lovable-chat-verify-'));
+  const checks = [];
+  send('verification:status', { message: 'Preparando cópia isolada para validar as alterações…' });
+  try {
+    await fs.cp(preparedWorkspace.root, root, {
+      recursive: true,
+      filter: source => !source.split(path.sep).some(part => ['node_modules', '.git', 'dist', '.next', '.output', '.turbo', '.cache'].includes(part))
+    });
+    for (const item of previewRestore) {
+      const relative = path.relative(preparedWorkspace.root, item.destination);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
+      const destination = path.resolve(root, relative);
+      if (!destination.startsWith(root + path.sep)) continue;
+      if (item.original) { await fs.mkdir(path.dirname(destination), { recursive: true }); await fs.writeFile(destination, item.original); }
+      else await fs.rm(destination, { force: true });
+    }
+    const dependencies = path.join(preparedWorkspace.root, 'node_modules');
+    try { await fs.access(dependencies); await fs.symlink(dependencies, path.join(root, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir'); } catch {}
+    for (const change of changes) {
+      const relative = path.normalize(String(change?.path || ''));
+      if (!relative || path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..' || part === '.git')) throw new Error('A proposta contém um caminho inválido para validação.');
+      const destination = path.resolve(root, relative);
+      if (!destination.startsWith(root + path.sep)) throw new Error('A proposta tenta sair da cópia temporária de validação.');
+      if (change.operation === 'delete') await fs.rm(destination, { force: true });
+      else {
+        const content = change.encoding === 'base64' ? Buffer.from(String(change.content || ''), 'base64') : Buffer.from(String(change.content ?? ''), 'utf8');
+        if (content.byteLength > MAX_FILE_BYTES) throw new Error(`Arquivo grande demais para validar: ${change.path}`);
+        await fs.mkdir(path.dirname(destination), { recursive: true });
+        await fs.writeFile(destination, content);
+      }
+    }
+    let manifest;
+    try { manifest = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')); }
+    catch { return { status: 'skipped', checks: [{ name: 'Scripts do projeto', status: 'skipped', output: 'Não existe package.json válido para descobrir verificações.' }], verifiedAt: Date.now() }; }
+    const scripts = manifest.scripts || {};
+    const names = ['test', 'typecheck', 'lint', 'build'].filter(name => typeof scripts[name] === 'string');
+    if (!names.length) return { status: 'skipped', checks: [{ name: 'Scripts do projeto', status: 'skipped', output: 'O projeto não define scripts test, typecheck, lint ou build.' }], verifiedAt: Date.now() };
+    for (const name of names) {
+      send('verification:status', { message: `Validando alterações: ${name}…` });
+      const result = await runProjectCheck(root, name);
+      checks.push({ name, status: result.passed ? 'passed' : 'failed', output: result.output });
+    }
+    return { status: checks.some(check => check.status === 'failed') ? 'failed' : 'passed', checks, verifiedAt: Date.now() };
+  } finally {
+    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+    send('verification:status', { message: 'Validação das alterações concluída.' });
+  }
+});
+
+ipcMain.handle('preview:start', async (_event, input) => {
+  const repo = String(input?.repo || '');
+  const branch = String(input?.branch || '');
+  const base = String(input?.base || '');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !branch || branch.includes('\0') || !/^[0-9a-f]{40}$/i.test(base)) throw new Error('Selecione um projeto e uma revisão válida antes de visualizar.');
+  if (projectProcess) await stopProject({ notify: false });
+  if (repositoryPreparation?.key === `${repo}@${branch}`) await repositoryPreparation.promise;
+  if (!preparedWorkspace || preparedWorkspace.repo !== repo || preparedWorkspace.branch !== branch || preparedWorkspace.base !== base) {
+    selectedRepo = { full_name: repo, default_branch: branch, base, changes: [] };
+    const runId = ++previewRunId;
+    if (preparedWorkspace?.root) await fs.rm(preparedWorkspace.root, { recursive: true, force: true }).catch(() => {});
+    preparedWorkspace = undefined;
+    const downloaded = await downloadRepoToTemp(runId);
+    await installPreviewDependencies(downloaded.root, downloaded.manifest, runId);
+    preparedWorkspace = { ...downloaded, repo, branch, base };
+  }
+  selectedRepo = { full_name: repo, default_branch: branch, base, changes: Array.isArray(input.changes) ? input.changes : [] };
+  const root = preparedWorkspace.root;
+  await restorePreviewChanges();
+  await writePreviewFiles(root, selectedRepo.changes);
+  clonePath = root;
+  startLocalServer(root, preparedWorkspace.manifest);
+  return { message: 'Projeto pronto. Iniciando a prévia local…' };
 });
 ipcMain.handle('preview:stop', async () => { await stopProject(); return true; });
 ipcMain.handle('preview:open', async () => {
@@ -257,7 +749,7 @@ ipcMain.handle('preview:open', async () => {
   return true;
 });
 
-async function stopProject() {
+async function stopProject({ notify = true } = {}) {
   if (projectProcess) {
     const child = projectProcess; projectProcess = null;
     if (process.platform === 'win32' && child.pid) await new Promise(resolve => {
@@ -276,8 +768,9 @@ async function stopProject() {
   localUrl = '';
   if (previewWindow && !previewWindow.isDestroyed()) previewWindow.close();
   previewWindow = null;
-  if (clonePath) { const oldPath = clonePath; clonePath = ''; await fs.rm(oldPath, { recursive: true, force: true }).catch(() => {}); }
-  send('preview:status', { state: 'stopped', message: 'Prévia encerrada e arquivos temporários removidos.' });
+  await restorePreviewChanges();
+  clonePath = '';
+  if (notify) send('preview:status', { state: 'stopped', message: 'Prévia encerrada. O projeto preparado fica pronto para a próxima visualização.' });
 }
 
 app.whenReady().then(async () => { ghToken = await readStoredToken(); createWindow(); });

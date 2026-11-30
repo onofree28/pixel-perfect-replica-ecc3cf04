@@ -1,4 +1,5 @@
 // Rotação automática entre modelos gratuitos do OpenRouter, com renovação quando o limite expira.
+import { providerFetch } from './providerFetch';
 export const FREE_AUTO = 'free:auto';
 export type Cooldowns = Record<string, number>; // modelo -> horário (ms) em que volta a ficar disponível
 const KEY_PREFIX = 'freeModelCooldowns:';
@@ -18,7 +19,7 @@ export async function accountScope(apiKey: string, base: string, signal: AbortSi
   if (scopeCache[cacheKey]) return scopeCache[cacheKey];
   let identity = apiKey.trim();
   try {
-    const response = await fetch(`${base}/key`, { headers: { Authorization: `Bearer ${apiKey}` }, signal });
+    const response = await providerFetch(`${base}/key`, { headers: { Authorization: `Bearer ${apiKey}` }, signal });
     if (response.ok) {
       const result = await response.json() as { data?: { creator_user_id?: string; workspace_id?: string } };
       const account = [result.data?.creator_user_id, result.data?.workspace_id].filter(Boolean).join(':');
@@ -33,12 +34,21 @@ export async function accountScope(apiKey: string, base: string, signal: AbortSi
 }
 export async function loadCooldowns(scope: string): Promise<Cooldowns> {
   const key = `${KEY_PREFIX}${scope}`;
-  const s = store(); if (!s) return memory[key] ?? {};
+  const s = store();
+  if (!s) {
+    if (typeof localStorage !== 'undefined') {
+      try { return JSON.parse(localStorage.getItem(key) || '{}') as Cooldowns; } catch {}
+    }
+    return memory[key] ?? {};
+  }
   const r = await s.get(key); return (r[key] as Cooldowns) ?? {};
 }
 async function saveCooldowns(scope: string, cooldowns: Cooldowns) {
   const key = `${KEY_PREFIX}${scope}`;
-  memory[key] = cooldowns; await store()?.set({ [key]: cooldowns });
+  memory[key] = cooldowns;
+  const s = store();
+  if (s) await s.set({ [key]: cooldowns });
+  else if (typeof localStorage !== 'undefined') localStorage.setItem(key, JSON.stringify(cooldowns));
 }
 
 /** Quando o limite se renova: usa o cabeçalho de reset; senão, limite diário renova à 00:00 UTC e o por minuto em 60s. */
@@ -56,7 +66,7 @@ export function isLimitError(status: number, message: string) { return status ==
 
 export async function freeModels(base: string, signal: AbortSignal): Promise<string[]> {
   if (cache && Date.now() - cache.at < 3_600_000) return cache.models;
-  const r = await fetch(`${base}/models`, { signal });
+  const r = await providerFetch(`${base}/models`, { signal });
   if (!r.ok) throw new Error('Não foi possível listar os modelos gratuitos do OpenRouter.');
   const data = await r.json() as { data: { id: string; pricing?: { prompt?: string; completion?: string }; context_length?: number; architecture?: { output_modalities?: string[] } }[] };
   const models = data.data.filter(m => m.id.endsWith(':free') && Number(m.pricing?.prompt) === 0 && Number(m.pricing?.completion) === 0 && (m.architecture?.output_modalities ?? ['text']).includes('text'))

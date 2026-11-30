@@ -1,5 +1,6 @@
 import { FREE_AUTO, accountScope, freeModels, loadCooldowns, available, markLimited, resetTime, isLimitError } from './freeModels';
 import { selectableProviders, type Attachment, type Provider, type ProviderConfig } from './types';
+import { providerFetch } from './providerFetch';
 type NativeSession = { prompt(input: string): Promise<string>; destroy(): void };
 type NativeAPI = { availability(): Promise<string>; create(options?: { signal: AbortSignal }): Promise<NativeSession> };
 function nativeAPI(): NativeAPI | undefined { return (globalThis as typeof globalThis & { LanguageModel?: NativeAPI }).LanguageModel; }
@@ -8,7 +9,7 @@ export { selectableProviders };
 export async function discoverModels(provider: Provider, config: ProviderConfig, signal: AbortSignal): Promise<string[]> {
   if (provider !== 'ollama' && provider !== 'lmstudio') throw new Error('A descoberta de modelos está disponível para Ollama e LM Studio.');
   const base = endpoint(config).href.replace(/\/$/, '');
-  const response = await fetch(`${base}/models`, { signal });
+  const response = await providerFetch(`${base}/models`, { signal });
   if (!response.ok) throw new Error(`${providerNames[provider]} não respondeu. Confira se o servidor está aberto e o endereço está correto.`);
   const data = await response.json() as { data?: { id?: string }[] };
   const models = (data.data ?? []).map(model => model.id).filter((id): id is string => Boolean(id));
@@ -20,7 +21,7 @@ export function endpoint(config: ProviderConfig): URL {
   if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw new Error('Use HTTPS ou HTTP apenas para localhost. Não inclua credenciais na URL.');
   return url;
 }
-export async function complete(provider: Provider, config: ProviderConfig, system: string, input: string, signal: AbortSignal, attachments: Attachment[] = []): Promise<string> {
+export async function complete(provider: Provider, config: ProviderConfig, system: string, input: string, signal: AbortSignal, attachments: Attachment[] = [], webSearch = false): Promise<string> {
   if (provider === 'chrome') {
     const api = nativeAPI();
     if (!api || await api.availability() === 'unavailable') throw new Error('Prompt API indisponível neste Chrome/dispositivo. Escolha outro provedor.');
@@ -38,7 +39,7 @@ export async function complete(provider: Provider, config: ProviderConfig, syste
       const free = available(models, await loadCooldowns(scope), Date.now());
       const model = free[0];
       if (!model) break;
-      try { return await complete(provider, { ...config, model }, system, input, signal, attachments); }
+      try { return await complete(provider, { ...config, model }, system, input, signal, attachments, webSearch); }
       catch (e) {
         const err = e as Error & { status?: number; reset?: string | null };
         if (!err.status || !(isLimitError(err.status, err.message) || err.status === 404 || err.status >= 500)) throw e;
@@ -61,9 +62,9 @@ export async function complete(provider: Provider, config: ProviderConfig, syste
   } else {
     url = `${base}/chat/completions`;
     if (config.key) headers['Authorization'] = `Bearer ${config.key}`;
-    body = { model: config.model, messages: [{ role: 'system', content: system }, { role: 'user', content: images.length ? [{ type: 'text', text: input }, ...images.map(a => ({ type: 'image_url', image_url: { url: a.data } }))] : input }], temperature: 0.2, stream: false };
+    body = { model: config.model, messages: [{ role: 'system', content: system }, { role: 'user', content: images.length ? [{ type: 'text', text: input }, ...images.map(a => ({ type: 'image_url', image_url: { url: a.data } }))] : input }], temperature: 0.2, stream: false, ...(provider === 'openrouter' && webSearch ? { tools: [{ type: 'openrouter:web_search' }, { type: 'openrouter:web_fetch' }] } : {}) };
   }
-  const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
+  const response = await providerFetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
   if (!response.ok) {
     const data = await response.json().catch(() => ({})) as { error?: { message?: string } };
     const meta = (data.error as { metadata?: { headers?: Record<string, string>; raw?: string } } | undefined)?.metadata;
@@ -81,4 +82,37 @@ export async function complete(provider: Provider, config: ProviderConfig, syste
 export async function testProvider(provider: Provider, config: ProviderConfig, signal: AbortSignal): Promise<string> {
   await complete(provider, config, 'Responda brevemente.', 'Responda apenas OK para testar a conexão.', signal);
   return 'Conexão verificada pelo provedor.';
+}
+
+export async function discoverImageModels(config: ProviderConfig, signal: AbortSignal): Promise<{ id: string; name: string; description: string }[]> {
+  if (!config.key) throw new Error('Conecte uma conta OpenRouter para consultar os modelos de imagem.');
+  const base = endpoint(config).href.replace(/\/$/, '');
+  const response = await providerFetch(`${base}/images/models`, { headers: { Authorization: `Bearer ${config.key}` }, signal });
+  if (!response.ok) throw new Error(`OpenRouter não conseguiu listar modelos de imagem (${response.status}).`);
+  const result = await response.json() as { data?: { id?: string; name?: string; description?: string; architecture?: { input_modalities?: string[]; output_modalities?: string[] } }[] };
+  return (result.data ?? []).filter(model => model.id && model.architecture?.output_modalities?.includes('image') && model.architecture.input_modalities?.includes('text')).slice(0, 20).map(model => ({ id: model.id!, name: model.name || model.id!, description: (model.description || '').slice(0, 240) }));
+}
+
+export async function imageModelPricing(config: ProviderConfig, model: string, signal: AbortSignal): Promise<string> {
+  if (!/^[a-z0-9._-]+\/[a-z0-9._-]+$/i.test(model)) throw new Error('Modelo de imagem inválido.');
+  const base = endpoint(config).href.replace(/\/$/, '');
+  const response = await providerFetch(`${base}/images/models/${model}/endpoints`, { headers: { Authorization: `Bearer ${config.key}` }, signal });
+  if (!response.ok) throw new Error('Não foi possível consultar o preço do modelo de imagem.');
+  const result = await response.json() as { endpoints?: { provider_name?: string; pricing?: { billable?: string; unit?: string; cost_usd?: number }[] }[] };
+  const entries = (result.endpoints ?? []).flatMap(endpoint => (endpoint.pricing ?? []).filter(price => typeof price.cost_usd === 'number').map(price => `${endpoint.provider_name || 'Provedor'}: US$ ${price.cost_usd} por ${price.unit || 'unidade'} (${price.billable || 'geração'})`)).slice(0, 6);
+  if (!entries.length) throw new Error('O catálogo não informou o preço deste modelo; para evitar uma cobrança sem transparência, a imagem não será gerada.');
+  return entries.join('\n');
+}
+
+export async function generateRasterImage(config: ProviderConfig, model: string, prompt: string, signal: AbortSignal): Promise<{ base64: string; mimeType: string; cost?: number }> {
+  if (!config.key) throw new Error('Conecte uma conta OpenRouter antes de gerar imagens.');
+  if (!prompt.trim() || prompt.length > 5000) throw new Error('Descrição da imagem inválida ou extensa demais.');
+  const base = endpoint(config).href.replace(/\/$/, '');
+  const response = await providerFetch(`${base}/images`, { method: 'POST', headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, prompt, response_format: 'b64_json' }), signal });
+  const result = await response.json().catch(() => ({})) as { data?: { b64_json?: string; media_type?: string }[]; usage?: { cost?: number }; error?: { message?: string } };
+  if (!response.ok) throw new Error(`OpenRouter (${response.status}): ${result.error?.message || 'A geração de imagem falhou.'}`);
+  const image = result.data?.[0];
+  if (!image?.b64_json || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.b64_json)) throw new Error('OpenRouter não retornou uma imagem válida.');
+  if (image.b64_json.length > 14_000_000) throw new Error('A imagem gerada excede o limite local de 10 MB.');
+  return { base64: image.b64_json, mimeType: image.media_type || 'image/png', ...(typeof result.usage?.cost === 'number' ? { cost: result.usage.cost } : {}) };
 }

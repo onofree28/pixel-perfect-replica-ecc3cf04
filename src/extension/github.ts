@@ -1,9 +1,20 @@
 import type { Change, Repo, Snapshot, TreeFile } from './types';
 import { MAX_FILE_BYTES } from './security';
+import { inDesktop } from './desktopRuntime';
 const encode = (s: string) => s.split('/').map(encodeURIComponent).join('/');
 export class GitHub {
   constructor(private token: string) {}
   async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+    if (inDesktop()) {
+      const result = await window.desktopApp!.githubRequest<T>(path, method, body);
+      if (result.error) {
+        const error = new Error(result.error.message) as Error & { status?: number; detail?: string };
+        if (result.error.status !== undefined) error.status = result.error.status;
+        if (result.error.detail !== undefined) error.detail = result.error.detail;
+        throw error;
+      }
+      return result.data as T;
+    }
     if (!this.token) throw new Error('Configure seu token GitHub.');
     const response = await fetch(`https://api.github.com${path}`, { method, headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${this.token}`, 'X-GitHub-Api-Version': '2022-11-28', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
     if (!response.ok) {
@@ -34,6 +45,16 @@ export class GitHub {
     const name = fullName.trim().replace(/^https:\/\/github\.com\//, '').replace(/\.git$|\/$/g, '');
     if (!/^[\w.-]+\/[\w.-]+$/.test(name)) throw new Error('Use o formato dono/repositório ou cole o link do GitHub.');
     return this.request<Repo>(`/repos/${name}`);
+  }
+  async createRepository(name: string, description = '', isPrivate = true): Promise<Repo> {
+    const normalized = name.trim();
+    if (!normalized) throw new Error('Informe o nome do repositório.');
+    if (inDesktop()) {
+      const created = await window.desktopApp!.createRepository({ name: normalized, description, private: isPrivate, starter: true });
+      return this.repo(created.full_name);
+    }
+    const created = await this.request<Repo>('/user/repos', 'POST', { name: normalized, description, private: isPrivate, auto_init: true });
+    return created;
   }
   async branches(repo: string): Promise<string[]> {
     const all: string[] = [];

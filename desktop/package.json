@@ -1,19 +1,25 @@
 {
   "name": "lovable-chat-assistant-desktop",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "private": true,
   "description": "Desktop local preview shell for Lovable Chat Assistant projects",
   "author": "Lovable Chat Assistant",
   "main": "main.cjs",
   "scripts": {
-    "start": "electron .",
+    "start": "concurrently -k \"vite --config vite.config.mjs --host 127.0.0.1 --port 5174\" \"wait-on tcp:5174 && electron . --dev\"",
+    "build:ui": "vite build --config vite.config.mjs",
     "assets": "node scripts/create-icon.mjs && powershell -ExecutionPolicy Bypass -File scripts/create-brand-assets.ps1",
-    "dist": "npm run assets && electron-builder --win nsis"
+    "dist": "npm run build:ui && npm run assets && electron-builder --win nsis"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@vitejs/plugin-react": "^5.2.0",
+    "concurrently": "^9.2.1",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
-    "png-to-ico": "^3.0.2"
+    "png-to-ico": "^3.0.2",
+    "vite": "^8.1.7",
+    "wait-on": "^8.0.4"
   },
   "build": {
     "appId": "dev.lovablechatassistant.desktop",
@@ -23,12 +29,13 @@
       "output": "installer-br"
     },
     "icon": "build/app.ico",
+    "extraMetadata": {
+      "main": "main.cjs"
+    },
     "files": [
       "main.cjs",
       "preload.cjs",
-      "index.html",
-      "renderer.js",
-      "styles.css",
+      "ui-dist/**/*",
       "package.json"
     ],
     "win": {
@@ -47,7 +54,12 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Lovable Chat Assistant Desktop",
       "language": "1046",
-      "installerLanguages": ["pt_BR"]
+      "installerLanguages": [
+        "pt_BR"
+      ]
     }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
   }
 }
