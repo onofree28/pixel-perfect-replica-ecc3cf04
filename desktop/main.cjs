@@ -692,6 +692,92 @@ async function runProjectCheck(root, name) {
   });
 }
 
+async function runEslintFiles(root, files) {
+  const eslintEntry = path.join(root, 'node_modules', 'eslint', 'bin', 'eslint.js');
+  try { await fs.access(eslintEntry); } catch { return { ok: false, error: 'ESLint não está instalado na cópia temporária.' }; }
+  if (!files.length) return { ok: true, diagnostics: [] };
+  return await new Promise(resolve => {
+    let output = '';
+    let errorOutput = '';
+    let settled = false;
+    const child = spawn(process.execPath, [eslintEntry, '--format', 'json', ...files], {
+      cwd: root, windowsHide: true, env: safeVerificationEnv(), stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const finish = result => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
+    child.stdout.on('data', chunk => { output = (output + chunk.toString()).slice(-4000000); });
+    child.stderr.on('data', chunk => { errorOutput = (errorOutput + chunk.toString()).slice(-12000); });
+    child.once('error', error => finish({ ok: false, error: error.message }));
+    child.once('exit', code => {
+      try {
+        const diagnostics = JSON.parse(output || '[]').flatMap(result => (result.messages || [])
+          .filter(message => message.severity === 2)
+          .map(message => ({ path: path.relative(root, result.filePath).replace(/\\/g, '/'), ruleId: message.ruleId || 'eslint', message: message.message })));
+        finish({ ok: true, diagnostics, code });
+      } catch { finish({ ok: false, error: `${errorOutput}\n${output}`.trim() || `ESLint encerrou com código ${code}.` }); }
+    });
+    const timer = setTimeout(() => {
+      if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
+      else child.kill('SIGTERM');
+      finish({ ok: false, error: 'ESLint excedeu o limite de 120 segundos.' });
+    }, 120000);
+  });
+}
+
+async function runChangedFileLint(root, changes, originals) {
+  const lintable = changes.filter(change => change.encoding !== 'base64' && /\.(?:[cm]?[jt]sx?)$/i.test(change.path));
+  if (!lintable.length) return { passed: true, output: 'Nenhum arquivo JavaScript ou TypeScript alterado para lint direcionado.' };
+  const proposed = new Map();
+  for (const relative of originals.keys()) {
+    const destination = path.resolve(root, relative);
+    try { proposed.set(relative, await fs.readFile(destination)); } catch (error) { if (error.code === 'ENOENT') proposed.set(relative, null); else throw error; }
+  }
+  try {
+    for (const [relative, content] of originals) {
+      const destination = path.resolve(root, relative);
+      if (content) { await fs.mkdir(path.dirname(destination), { recursive: true }); await fs.writeFile(destination, content); }
+      else await fs.rm(destination, { force: true });
+    }
+    const baselinePaths = [];
+    for (const change of lintable) {
+      const relative = path.normalize(change.path);
+      if (originals.get(relative)) baselinePaths.push(relative);
+    }
+    const baseline = await runEslintFiles(root, baselinePaths);
+    for (const [relative, content] of proposed) {
+      const destination = path.resolve(root, relative);
+      if (content) { await fs.mkdir(path.dirname(destination), { recursive: true }); await fs.writeFile(destination, content); }
+      else await fs.rm(destination, { force: true });
+    }
+    if (!baseline.ok) return { passed: false, output: `Não foi possível comparar o lint anterior com o atualizado: ${baseline.error}` };
+    const candidatePaths = lintable.filter(change => proposed.get(path.normalize(change.path))).map(change => path.normalize(change.path));
+    const candidate = await runEslintFiles(root, candidatePaths);
+    if (!candidate.ok) return { passed: false, output: `Não foi possível executar o lint direcionado: ${candidate.error}` };
+    const inherited = new Map();
+    for (const diagnostic of baseline.diagnostics) {
+      const key = `${diagnostic.path}\0${diagnostic.ruleId}\0${diagnostic.message}`;
+      inherited.set(key, (inherited.get(key) || 0) + 1);
+    }
+    const newErrors = [];
+    for (const diagnostic of candidate.diagnostics) {
+      const key = `${diagnostic.path}\0${diagnostic.ruleId}\0${diagnostic.message}`;
+      const count = inherited.get(key) || 0;
+      if (count) inherited.set(key, count - 1);
+      else newErrors.push(diagnostic);
+    }
+    const existingCount = candidate.diagnostics.length - newErrors.length;
+    const output = newErrors.length
+      ? `ESLint encontrou ${newErrors.length} erro(s) novo(s) nos arquivos alterados:\n${newErrors.map(item => `${item.path}: ${item.ruleId}: ${item.message}`).join('\n')}`
+      : `Lint aprovado nos arquivos alterados. ${existingCount ? `${existingCount} erro(s) já existiam na versão original e foram desconsiderados.` : 'Nenhum erro.'}`;
+    return { passed: newErrors.length === 0, output };
+  } finally {
+    for (const [relative, content] of proposed) {
+      const destination = path.resolve(root, relative);
+      if (content) { await fs.mkdir(path.dirname(destination), { recursive: true }); await fs.writeFile(destination, content); }
+      else await fs.rm(destination, { force: true });
+    }
+  }
+}
+
 ipcMain.handle('project:verify-changes', async (_event, input) => {
   const repo = String(input?.repo || '');
   const branch = String(input?.branch || '');
@@ -701,6 +787,7 @@ ipcMain.handle('project:verify-changes', async (_event, input) => {
   if (!changes.length) return { status: 'skipped', checks: [], verifiedAt: Date.now() };
   const root = await fs.mkdtemp(path.join(PREVIEW_WORKSPACES, 'lovable-chat-verify-'));
   const checks = [];
+  const originals = new Map();
   send('verification:status', { message: 'Preparando cópia isolada para validar as alterações…' });
   try {
     await fs.cp(preparedWorkspace.root, root, {
@@ -722,6 +809,9 @@ ipcMain.handle('project:verify-changes', async (_event, input) => {
       if (!relative || path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..' || part === '.git')) throw new Error('A proposta contém um caminho inválido para validação.');
       const destination = path.resolve(root, relative);
       if (!destination.startsWith(root + path.sep)) throw new Error('A proposta tenta sair da cópia temporária de validação.');
+      let original = null;
+      try { original = await fs.readFile(destination); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      originals.set(relative, original);
       if (change.operation === 'delete') await fs.rm(destination, { force: true });
       else {
         const content = change.encoding === 'base64' ? Buffer.from(String(change.content || ''), 'base64') : Buffer.from(String(change.content ?? ''), 'utf8');
@@ -738,8 +828,10 @@ ipcMain.handle('project:verify-changes', async (_event, input) => {
     if (!names.length) return { status: 'skipped', checks: [{ name: 'Scripts do projeto', status: 'skipped', output: 'O projeto não define scripts test, typecheck, lint ou build.' }], verifiedAt: Date.now() };
     for (const name of names) {
       send('verification:status', { message: `Validando alterações: ${name}…` });
-      const result = await runProjectCheck(root, name);
-      checks.push({ name, status: result.passed ? 'passed' : 'failed', output: result.output });
+      const result = name === 'lint' && /\beslint\b/i.test(String(scripts[name]))
+        ? await runChangedFileLint(root, changes, originals)
+        : await runProjectCheck(root, name);
+      checks.push({ name: name === 'lint' && /\beslint\b/i.test(String(scripts[name])) ? 'lint · arquivos alterados' : name, status: result.passed ? 'passed' : 'failed', output: result.output });
     }
     return { status: checks.some(check => check.status === 'failed') ? 'failed' : 'passed', checks, verifiedAt: Date.now() };
   } finally {
