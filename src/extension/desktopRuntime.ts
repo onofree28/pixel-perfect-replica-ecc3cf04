@@ -2,6 +2,7 @@ import type { Change, Settings, Conversation, ProjectValidation } from './types'
 
 export type DesktopGitHubResult<T = unknown> = { data?: T; error?: { message: string; status?: number; detail?: string } };
 export type StockImageCandidate = { id: string; title: string; creator: string; license: string; licenseVersion: string; licenseUrl: string; url: string; thumbnail: string; sourceUrl: string; attribution: string; width: number; height: number };
+export type StockVideoCandidate = { id: string; title: string; creator: string; license: string; licenseUrl: string; url: string; sourceUrl: string; mimeType: string; width: number; height: number; duration: number; size: number };
 export type { ProjectValidation } from './types';
 export type DesktopBridge = {
   loadAssistantState(): Promise<{ settings: Settings; conversations: Conversation[] }>;
@@ -24,6 +25,8 @@ export type DesktopBridge = {
   providerRequest(input: { id: string; url: string; method: string; headers: Record<string, string>; body?: string }): Promise<{ status: number; headers: Record<string, string>; body: string }>;
   searchStockImages(query: string): Promise<StockImageCandidate[]>;
   downloadStockImage(url: string): Promise<{ base64: string; mimeType: string }>;
+  searchStockVideos(query: string): Promise<StockVideoCandidate[]>;
+  downloadStockVideo(url: string): Promise<{ base64: string; mimeType: string }>;
   cancelProviderRequest(id: string): void;
   startPreview(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<{ message: string }>;
   updatePreview(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<{ message: string }>;

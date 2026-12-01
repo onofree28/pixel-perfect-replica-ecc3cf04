@@ -423,6 +423,64 @@ ipcMain.handle('assets:download-stock', async (_event, rawUrl) => {
   }
   return { base64: Buffer.concat(chunks).toString('base64'), mimeType };
 });
+ipcMain.handle('assets:search-videos', async (_event, rawQuery) => {
+  const query = String(rawQuery || '').trim().slice(0, 160);
+  if (query.length < 2) throw new Error('Digite pelo menos dois termos para buscar um vídeo.');
+  const params = new URLSearchParams({ action: 'query', generator: 'search', gsrsearch: `${query} filetype:video`, gsrnamespace: '6', gsrlimit: '30', prop: 'videoinfo', viprop: 'url|size|mime|extmetadata|mediatype', format: 'json', origin: '*' });
+  let response;
+  try {
+    response = await fetch(`https://commons.wikimedia.org/w/api.php?${params}`, { headers: { Accept: 'application/json', 'User-Agent': 'LovableChatAssistantDesktop/0.2 (Wikimedia Commons video search)' }, signal: AbortSignal.timeout(12000) });
+  } catch (error) { throw new Error(error.name === 'TimeoutError' ? 'A busca de vídeos excedeu o tempo limite.' : 'Não foi possível conectar ao Wikimedia Commons.'); }
+  if (!response.ok) throw new Error(`Wikimedia Commons respondeu com erro ${response.status}.`);
+  const payload = await response.json();
+  const pages = Object.values(payload?.query?.pages || {});
+  const stripHtml = value => String(value || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&#160;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+  const safeUrl = value => { try { const url = new URL(String(value || '')); return url.protocol === 'https:' && url.hostname === 'upload.wikimedia.org' && !url.username && !url.password && !url.port ? url.href : ''; } catch { return ''; } };
+  const candidates = pages.flatMap(page => {
+    const info = page.videoinfo?.[0];
+    const meta = info?.extmetadata || {};
+    const license = stripHtml(meta.LicenseShortName?.value);
+    const licenseUrl = String(meta.LicenseUrl?.value || '');
+    const normalizedLicense = license.toLowerCase().replace(/\s+/g, ' ');
+    const allowedLicense = /^(cc0|public domain|pdm|cc by(?:-sa)?(?:\s|$))/i.test(normalizedLicense) && !/review needed|non.?commercial|no.?derivatives|sampling/i.test(normalizedLicense);
+    const creator = stripHtml(meta.Artist?.value || meta.Credit?.value).slice(0, 180) || 'Autor não informado';
+    const url = safeUrl(info?.url);
+    const rawMimeType = String(info?.mime || '').toLowerCase();
+    const mediaType = String(info?.mediatype || '').toUpperCase();
+    const mimeType = rawMimeType === 'application/ogg' && mediaType === 'VIDEO' ? 'video/ogg' : rawMimeType;
+    const duration = Number(info?.duration) || 0;
+    const size = Number(info?.size) || 0;
+    const width = Number(info?.width) || 0;
+    const height = Number(info?.height) || 0;
+    const sourceUrl = `https://commons.wikimedia.org/wiki/${encodeURIComponent(String(page.title || '').replace(/ /g, '_'))}`;
+    if (!url || mediaType !== 'VIDEO' || !/^video\/(?:webm|mp4|ogg)$/.test(mimeType) || !allowedLicense || !/^https:\/\/(?:creativecommons\.org|commons\.wikimedia\.org)\//i.test(licenseUrl) || duration < 2 || duration > 12 || size < 1 || size > 18 * 1024 * 1024 || Math.max(width, height) < 480 || /license review needed/i.test(JSON.stringify(meta))) return [];
+    return [{ id: String(page.pageid), title: stripHtml(page.title).replace(/^File:/, '').slice(0, 260), creator, license, licenseUrl, url, sourceUrl, mimeType, width, height, duration, size }];
+  });
+  return candidates.slice(0, 12);
+});
+ipcMain.handle('assets:download-video', async (_event, rawUrl) => {
+  let url;
+  try { url = new URL(String(rawUrl || '')); } catch { throw new Error('O endereço do vídeo é inválido.'); }
+  if (url.protocol !== 'https:' || url.hostname !== 'upload.wikimedia.org' || url.username || url.password || url.port) throw new Error('O endereço do vídeo não é seguro para download.');
+  const response = await fetch(url, { redirect: 'error', headers: { Accept: 'video/webm,video/mp4,video/ogg', 'User-Agent': 'LovableChatAssistantDesktop/0.2 (Wikimedia Commons video download)' }, signal: AbortSignal.timeout(30000) });
+  const responseMimeType = (response.headers.get('content-type') || '').split(';')[0].toLowerCase();
+  const mimeType = responseMimeType === 'application/ogg' ? 'video/ogg' : responseMimeType;
+  if (!response.ok || !['video/webm', 'video/mp4', 'video/ogg'].includes(mimeType)) throw new Error('O vídeo escolhido não está disponível em formato compatível.');
+  const limit = 18 * 1024 * 1024;
+  const declaredSize = Number(response.headers.get('content-length') || 0);
+  if (declaredSize > limit) throw new Error('O vídeo encontrado é grande demais para incluir no projeto.');
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Não foi possível baixar o vídeo selecionado.');
+  const chunks = []; let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) { await reader.cancel(); throw new Error('O vídeo encontrado é grande demais para incluir no projeto.'); }
+    chunks.push(Buffer.from(value));
+  }
+  return { base64: Buffer.concat(chunks).toString('base64'), mimeType };
+});
 ipcMain.handle('provider:request', async (_event, input) => {
   const id = String(input?.id || '');
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Identificador de solicitação inválido.');
@@ -439,7 +497,7 @@ ipcMain.handle('provider:request', async (_event, input) => {
   try {
     const response = await fetch(url, { method, headers, ...(typeof input.body === 'string' ? { body: input.body } : {}), signal: controller.signal });
     const responseHeaders = {};
-    for (const key of ['content-type', 'x-ratelimit-reset']) { const value = response.headers.get(key); if (value) responseHeaders[key] = value; }
+    for (const key of ['content-type', 'x-ratelimit-reset', 'retry-after']) { const value = response.headers.get(key); if (value) responseHeaders[key] = value; }
     return { status: response.status, headers: responseHeaders, body: await response.text() };
   } finally { providerRequests.delete(id); }
 });

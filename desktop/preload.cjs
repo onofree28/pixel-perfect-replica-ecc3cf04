@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld('desktopApp', {
   providerRequest: input => ipcRenderer.invoke('provider:request', input),
   searchStockImages: query => ipcRenderer.invoke('assets:search-stock', query),
   downloadStockImage: url => ipcRenderer.invoke('assets:download-stock', url),
+  searchStockVideos: query => ipcRenderer.invoke('assets:search-videos', query),
+  downloadStockVideo: url => ipcRenderer.invoke('assets:download-video', url),
   cancelProviderRequest: id => ipcRenderer.send('provider:cancel', id),
   startPreview: input => ipcRenderer.invoke('preview:start', input),
   updatePreview: input => ipcRenderer.invoke('preview:update', input),
