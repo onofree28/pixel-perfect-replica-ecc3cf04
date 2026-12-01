@@ -29,6 +29,7 @@ let repositoryPreparation;
 let previewRestore = [];
 let ghToken = '';
 let previewRunId = 0;
+let previewUpdateQueue = Promise.resolve();
 const providerRequests = new Map();
 let integrationAuthServer;
 let integrationAuthState;
@@ -863,6 +864,26 @@ ipcMain.handle('preview:start', async (_event, input) => {
   clonePath = root;
   startLocalServer(root, preparedWorkspace.manifest);
   return { message: 'Projeto pronto. Iniciando a prévia local…' };
+});
+ipcMain.handle('preview:update', (_event, input) => {
+  const operation = previewUpdateQueue.then(async () => {
+    const repo = String(input?.repo || '');
+    const branch = String(input?.branch || '');
+    const base = String(input?.base || '');
+    if (!projectProcess || !localUrl || !preparedWorkspace || preparedWorkspace.repo !== repo || preparedWorkspace.branch !== branch || preparedWorkspace.base !== base || clonePath !== preparedWorkspace.root) {
+      throw new Error('A prévia local ainda não está pronta para receber alterações.');
+    }
+    const changes = Array.isArray(input?.changes) ? input.changes : [];
+    await restorePreviewChanges();
+    await writePreviewFiles(preparedWorkspace.root, changes);
+    selectedRepo = { full_name: repo, default_branch: branch, base, changes };
+    setTimeout(() => send('preview:reload'), 150);
+    const message = 'Prévia atualizada com as alterações mais recentes.';
+    send('preview:status', { state: 'running', message });
+    return { message };
+  });
+  previewUpdateQueue = operation.catch(() => {});
+  return operation;
 });
 ipcMain.handle('preview:stop', async () => { await stopProject(); return true; });
 ipcMain.handle('preview:open', async () => {

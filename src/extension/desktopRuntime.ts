@@ -23,12 +23,14 @@ export type DesktopBridge = {
   downloadStockImage(url: string): Promise<{ base64: string; mimeType: string }>;
   cancelProviderRequest(id: string): void;
   startPreview(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<{ message: string }>;
+  updatePreview(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<{ message: string }>;
   verifyProjectChanges(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<ProjectValidation>;
   stopPreview(): Promise<boolean>;
   openPreview(): Promise<boolean>;
   onPreviewStatus(callback: (value: { state: string; message: string }) => void): () => void;
   onPreviewOutput(callback: (text: string) => void): () => void;
   onPreviewUrl(callback: (url: string) => void): () => void;
+  onPreviewReload(callback: () => void): () => void;
   onVerificationStatus(callback: (value: { message: string }) => void): () => void;
 };
 

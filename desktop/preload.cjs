@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('desktopApp', {
   downloadStockImage: url => ipcRenderer.invoke('assets:download-stock', url),
   cancelProviderRequest: id => ipcRenderer.send('provider:cancel', id),
   startPreview: input => ipcRenderer.invoke('preview:start', input),
+  updatePreview: input => ipcRenderer.invoke('preview:update', input),
   verifyProjectChanges: input => ipcRenderer.invoke('project:verify-changes', input),
   stopPreview: () => ipcRenderer.invoke('preview:stop'),
   openPreview: () => ipcRenderer.invoke('preview:open'),
@@ -33,5 +34,6 @@ contextBridge.exposeInMainWorld('desktopApp', {
   onPreviewStatus: callback => subscribe('preview:status', callback),
   onPreviewOutput: callback => subscribe('preview:output', callback),
   onPreviewUrl: callback => subscribe('preview:url', callback),
+  onPreviewReload: callback => subscribe('preview:reload', callback),
   onVerificationStatus: callback => subscribe('verification:status', callback)
 });
