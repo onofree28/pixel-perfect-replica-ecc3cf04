@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, safeStorage, shell, dialog } = require('electron');
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -17,6 +17,8 @@ const PREVIEW_WORKSPACES = path.join(
     : path.join(previewBase, 'Lovable Chat Assistant'),
   'preview-workspaces'
 );
+const DEFAULT_PROJECTS_ROOT = path.join(app.getPath('documents'), 'Lovable Chat Assistant', 'projects');
+let projectsRoot = DEFAULT_PROJECTS_ROOT;
 let window;
 let previewWindow;
 let projectProcess;
@@ -170,6 +172,53 @@ ipcMain.handle('integration:call', async (_event, input) => callMcpTool(String(i
 function send(channel, value) {
   if (window && !window.isDestroyed()) window.webContents.send(channel, value);
 }
+
+async function loadProjectsRoot() {
+  try {
+    const state = JSON.parse(await fs.readFile(path.join(app.getPath('userData'), 'project-location.json'), 'utf8'));
+    if (typeof state.root === 'string' && path.isAbsolute(state.root)) projectsRoot = state.root;
+  } catch {}
+}
+
+function gitBlobSha(content) {
+  return crypto.createHash('sha1').update(`blob ${content.byteLength}\0`).update(content).digest('hex');
+}
+
+async function readWorkspaceMetadata(root) {
+  try { return JSON.parse(await fs.readFile(path.join(root, '.lovable-chat-assistant.workspace.json'), 'utf8')); }
+  catch { return { files: {} }; }
+}
+
+async function writeWorkspaceMetadata(root, metadata) {
+  await fs.writeFile(path.join(root, '.lovable-chat-assistant.workspace.json'), JSON.stringify(metadata, null, 2), { mode: 0o600 });
+}
+
+function projectWorkspacePath(fullName) {
+  const [owner, repo] = fullName.split('/');
+  if (!owner || !repo || !/^[\w.-]+$/.test(owner) || !/^[\w.-]+$/.test(repo)) throw new Error('Nome de repositório inválido para a pasta local.');
+  const root = path.resolve(projectsRoot, owner, repo);
+  if (!root.startsWith(path.resolve(projectsRoot) + path.sep)) throw new Error('Caminho local do projeto inválido.');
+  return root;
+}
+
+ipcMain.handle('workspace:location', () => ({ root: projectsRoot, defaultRoot: DEFAULT_PROJECTS_ROOT, customized: projectsRoot !== DEFAULT_PROJECTS_ROOT }));
+ipcMain.handle('workspace:open', async (_event, fullName) => {
+  const target = fullName ? projectWorkspacePath(String(fullName)) : projectsRoot;
+  await fs.mkdir(target, { recursive: true });
+  const error = await shell.openPath(target);
+  if (error) throw new Error(`Não foi possível abrir a pasta local: ${error}`);
+  return true;
+});
+ipcMain.handle('workspace:choose-location', async () => {
+  const result = await dialog.showOpenDialog(window, { title: 'Escolher pasta dos projetos', defaultPath: projectsRoot, properties: ['openDirectory', 'createDirectory'] });
+  if (result.canceled || !result.filePaths[0]) return { root: projectsRoot, canceled: true };
+  if (projectProcess) await stopProject();
+  projectsRoot = path.resolve(result.filePaths[0]);
+  await fs.mkdir(projectsRoot, { recursive: true });
+  await fs.writeFile(path.join(app.getPath('userData'), 'project-location.json'), JSON.stringify({ root: projectsRoot }, null, 2), { mode: 0o600 });
+  preparedWorkspace = undefined;
+  return { root: projectsRoot, canceled: false };
+});
 
 function createWindow() {
   window = new BrowserWindow({
@@ -487,18 +536,23 @@ function prepareRepository(fullName, branch) {
   const promise = (async () => {
   if (!/^[\w.-]+\/[\w.-]+$/.test(fullName) || !branch || branch.includes('\0')) throw new Error('Selecione um repositório GitHub válido.');
   const ref = await githubRequest(`/repos/${fullName}/git/ref/heads/${encodeURIComponent(branch)}`);
-  if (preparedWorkspace?.repo === fullName && preparedWorkspace?.branch === branch && preparedWorkspace?.base === ref.object.sha) return { full_name: fullName, default_branch: branch, prepared: true };
+  if (preparedWorkspace?.repo === fullName && preparedWorkspace?.branch === branch && preparedWorkspace?.base === ref.object.sha) {
+    selectedRepo = { full_name: fullName, default_branch: branch, base: ref.object.sha, changes: [] };
+    if (!projectProcess) { clonePath = preparedWorkspace.root; startLocalServer(clonePath, preparedWorkspace.manifest); }
+    return { full_name: fullName, default_branch: branch, prepared: true };
+  }
   await stopProject();
-  if (preparedWorkspace?.root) await fs.rm(preparedWorkspace.root, { recursive: true, force: true }).catch(() => {});
   preparedWorkspace = undefined;
   selectedRepo = { full_name: fullName, default_branch: branch };
   const runId = ++previewRunId;
   try {
     selectedRepo.base = ref.object.sha;
-    const downloaded = await downloadRepoToTemp(runId);
+    const downloaded = await downloadRepoToWorkspace(runId);
     if (runId !== previewRunId) throw new Error('Preparação cancelada.');
     await installPreviewDependencies(downloaded.root, downloaded.manifest, runId);
     preparedWorkspace = { ...downloaded, repo: fullName, branch, base: selectedRepo.base };
+    clonePath = preparedWorkspace.root;
+    startLocalServer(clonePath, preparedWorkspace.manifest);
     send('preview:status', { state: 'prepared', message: `Projeto ${fullName} baixado e pronto para prévia.` });
     return { full_name: fullName, default_branch: branch, prepared: true };
   } catch (error) {
@@ -513,9 +567,9 @@ function prepareRepository(fullName, branch) {
 
 ipcMain.handle('github:select-repo', (_event, input) => prepareRepository(String(input?.full_name || ''), String(input?.default_branch || 'main')));
 
-async function downloadRepoToTemp(runId) {
+async function downloadRepoToWorkspace(runId) {
   if (!selectedRepo) throw new Error('Selecione um repositório primeiro.');
-  send('preview:status', { state: 'downloading', message: `Baixando ${selectedRepo.full_name} para uma pasta temporária…` });
+  send('preview:status', { state: 'downloading', message: `Sincronizando ${selectedRepo.full_name} na pasta local…` });
   const treeRef = selectedRepo.base || encodeURIComponent(selectedRepo.default_branch);
   const tree = await githubRequest(`/repos/${selectedRepo.full_name}/git/trees/${treeRef}?recursive=1`);
   if (tree.truncated) throw new Error('O repositório é grande demais para baixar em uma única etapa.');
@@ -524,10 +578,11 @@ async function downloadRepoToTemp(runId) {
   const size = files.reduce((total, file) => total + (file.size || 0), 0);
   if (size > MAX_REPO_BYTES) throw new Error('O projeto excede o limite de 200 MB para prévia local.');
   if (!files.length) throw new Error('Este repositório ainda não tem arquivos. Crie o projeto ou adicione um arquivo antes de visualizar.');
-  await fs.mkdir(PREVIEW_WORKSPACES, { recursive: true });
-  // TEMP may be an 8.3 short path on Windows; Vite resolves source files to
-  // their long path and then rejects them as outside server.fs.allow.
-  const root = await fs.mkdtemp(path.join(PREVIEW_WORKSPACES, 'lovable-chat-preview-'));
+  const root = projectWorkspacePath(selectedRepo.full_name);
+  await fs.mkdir(root, { recursive: true });
+  const metadata = await readWorkspaceMetadata(root);
+  const previousFiles = metadata.files && typeof metadata.files === 'object' ? metadata.files : {};
+  const nextFiles = Object.fromEntries(files.map(file => [file.path, file.sha]));
   try {
     let processed = 0;
     for (let i = 0; i < files.length; i += 8) {
@@ -539,6 +594,13 @@ async function downloadRepoToTemp(runId) {
         if (path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..')) { processed += 1; return; }
         const destination = path.resolve(root, relative);
         if (!destination.startsWith(root + path.sep)) { processed += 1; return; }
+        if (previousFiles[file.path] === file.sha) { processed += 1; return; }
+        try {
+          const existing = await fs.readFile(destination);
+          const localSha = gitBlobSha(existing);
+          if (localSha === file.sha) { processed += 1; return; }
+          if (previousFiles[file.path] && localSha !== previousFiles[file.path]) throw new Error(`O arquivo local ${file.path} tem alterações que ainda não foram sincronizadas. Faça uma cópia antes de atualizar o repositório.`);
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
         const blob = await githubRequest(`/repos/${selectedRepo.full_name}/git/blobs/${file.sha}`);
         if (blob.encoding !== 'base64') { processed += 1; return; }
         await fs.mkdir(path.dirname(destination), { recursive: true });
@@ -547,12 +609,24 @@ async function downloadRepoToTemp(runId) {
         if (processed % 12 === 0 || processed === files.length) send('preview:status', { state: 'downloading', message: `Baixando arquivos… ${processed}/${files.length}` });
       }));
     }
+    for (const [relativePath, previousSha] of Object.entries(previousFiles)) {
+      if (Object.hasOwn(nextFiles, relativePath)) continue;
+      const relative = path.normalize(relativePath);
+      if (!relative || path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..' || part === '.git')) continue;
+      const destination = path.resolve(root, relative);
+      if (!destination.startsWith(root + path.sep)) continue;
+      try {
+        const existing = await fs.readFile(destination);
+        if (gitBlobSha(existing) !== previousSha) throw new Error(`O arquivo local ${relativePath} tem alterações que ainda não foram sincronizadas e seria excluído pelo GitHub. Faça uma cópia antes de atualizar.`);
+        await fs.rm(destination, { force: true });
+      } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
     for (const change of selectedRepo.changes || []) {
       if (runId !== previewRunId) throw new Error('Prévia cancelada.');
       const relative = path.normalize(String(change.path || ''));
       if (!relative || path.isAbsolute(relative) || relative.split(path.sep).some(part => part === '..' || part === '.git')) throw new Error('A proposta contém um caminho inválido para a prévia.');
       const destination = path.resolve(root, relative);
-      if (!destination.startsWith(root + path.sep)) throw new Error('A proposta tenta sair da pasta temporária.');
+      if (!destination.startsWith(root + path.sep)) throw new Error('A proposta tenta sair da pasta do projeto.');
       if (change.operation === 'delete') await fs.rm(destination, { force: true });
       else {
         const content = change.encoding === 'base64' ? Buffer.from(change.content, 'base64') : Buffer.from(String(change.content ?? ''), 'utf8');
@@ -567,9 +641,9 @@ async function downloadRepoToTemp(runId) {
     catch { throw new Error('O repositório foi baixado, mas não contém um package.json válido para iniciar uma prévia web.'); }
     if (!manifest.scripts?.dev) throw new Error('O repositório precisa ter um script "dev" em package.json para abrir a prévia.');
     if (runId !== previewRunId) throw new Error('Prévia cancelada.');
+    await writeWorkspaceMetadata(root, { ...metadata, repo: selectedRepo.full_name, branch: selectedRepo.default_branch, base: selectedRepo.base, files: nextFiles });
     return { root, manifest, files: files.map(file => file.path) };
   } catch (error) {
-    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
 }
@@ -614,6 +688,20 @@ function startLocalServer(root, manifest) {
 async function installPreviewDependencies(root, manifest, runId) {
   const hasDependencies = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies, ...manifest.optionalDependencies }).length > 0;
   if (!hasDependencies) return;
+  const dependencyFiles = ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb'];
+  const dependencyHash = crypto.createHash('sha256');
+  for (const filename of dependencyFiles) {
+    try { dependencyHash.update(filename).update(await fs.readFile(path.join(root, filename))); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  const fingerprint = `${process.platform}-${process.arch}-${dependencyHash.digest('hex')}`;
+  const metadata = await readWorkspaceMetadata(root);
+  try {
+    await fs.access(path.join(root, 'node_modules'));
+    if (metadata.dependencyFingerprint === fingerprint) {
+      send('preview:status', { state: 'prepared', message: 'Dependências locais reutilizadas; o projeto está pronto para prévia.' });
+      return;
+    }
+  } catch {}
   const windows = process.platform === 'win32';
   const hasBunLock = require('node:fs').existsSync(path.join(root, 'bun.lock')) || require('node:fs').existsSync(path.join(root, 'bun.lockb'));
   const bunCommand = windows ? 'bun.cmd' : 'bun';
@@ -629,6 +717,8 @@ async function installPreviewDependencies(root, manifest, runId) {
     install.once('error', error => reject(new Error(`Não foi possível instalar as dependências com ${useBun ? 'Bun' : 'npm'}: ${error.message}`)));
     install.once('exit', code => code === 0 ? resolve() : reject(new Error(`A instalação das dependências terminou com erro (${code}). Confira a saída do processo.`)));
   });
+  if (runId !== previewRunId) throw new Error('Preparação cancelada.');
+  await writeWorkspaceMetadata(root, { ...metadata, dependencyFingerprint: fingerprint });
 }
 
 async function writePreviewFiles(root, files) {
@@ -846,14 +936,14 @@ ipcMain.handle('preview:start', async (_event, input) => {
   const branch = String(input?.branch || '');
   const base = String(input?.base || '');
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !branch || branch.includes('\0') || !/^[0-9a-f]{40}$/i.test(base)) throw new Error('Selecione um projeto e uma revisão válida antes de visualizar.');
-  if (projectProcess) await stopProject({ notify: false });
+  const sameWorkspace = preparedWorkspace?.repo === repo && preparedWorkspace?.branch === branch && preparedWorkspace?.base === base;
+  if (projectProcess && !sameWorkspace) await stopProject({ notify: false });
   if (repositoryPreparation?.key === `${repo}@${branch}`) await repositoryPreparation.promise;
   if (!preparedWorkspace || preparedWorkspace.repo !== repo || preparedWorkspace.branch !== branch || preparedWorkspace.base !== base) {
     selectedRepo = { full_name: repo, default_branch: branch, base, changes: [] };
     const runId = ++previewRunId;
-    if (preparedWorkspace?.root) await fs.rm(preparedWorkspace.root, { recursive: true, force: true }).catch(() => {});
     preparedWorkspace = undefined;
-    const downloaded = await downloadRepoToTemp(runId);
+    const downloaded = await downloadRepoToWorkspace(runId);
     await installPreviewDependencies(downloaded.root, downloaded.manifest, runId);
     preparedWorkspace = { ...downloaded, repo, branch, base };
   }
@@ -862,7 +952,8 @@ ipcMain.handle('preview:start', async (_event, input) => {
   await restorePreviewChanges();
   await writePreviewFiles(root, selectedRepo.changes);
   clonePath = root;
-  startLocalServer(root, preparedWorkspace.manifest);
+  if (!projectProcess) startLocalServer(root, preparedWorkspace.manifest);
+  else if (localUrl) setTimeout(() => send('preview:reload'), 150);
   return { message: 'Projeto pronto. Iniciando a prévia local…' };
 });
 ipcMain.handle('preview:update', (_event, input) => {
@@ -920,5 +1011,5 @@ async function stopProject({ notify = true } = {}) {
   if (notify) send('preview:status', { state: 'stopped', message: 'Prévia encerrada. O projeto preparado fica pronto para a próxima visualização.' });
 }
 
-app.whenReady().then(async () => { ghToken = await readStoredToken(); createWindow(); });
+app.whenReady().then(async () => { await loadProjectsRoot(); ghToken = await readStoredToken(); createWindow(); });
 app.on('window-all-closed', () => { void stopProject(); if (process.platform !== 'darwin') app.quit(); });

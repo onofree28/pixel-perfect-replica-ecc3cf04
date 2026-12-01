@@ -339,6 +339,10 @@
 .advanced-settings { display: grid; gap: .8rem; padding: .8rem; border: 1px solid var(--border); border-radius: var(--radius); font-size: .8rem; }
 .advanced-settings summary { cursor: pointer; color: var(--muted-foreground); }
 .notice { padding: .7rem .85rem; border: 1px solid var(--border); border-left: 3px solid var(--warning); border-radius: var(--radius); background: var(--sunken); font-size: .8rem; color: var(--foreground); }
+.workspace-location { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--sunken); }
+.workspace-location > div { min-width: 0; }
+.workspace-location strong, .workspace-location small { display: block; }
+.workspace-location small { overflow-wrap: anywhere; color: var(--muted-foreground); font-size: .75rem; margin-top: 3px; }
 .security-note { display: flex; gap: .5rem; font-size: .74rem; color: var(--muted-foreground); } .security-note svg { color: var(--primary); flex-shrink: 0; }
 .external-link { display: inline-flex; gap: .3rem; align-items: center; font-size: .8rem; color: var(--primary); }
 .modal-footer { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding: .9rem 1.2rem; border-top: 1px solid var(--border); }

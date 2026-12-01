@@ -13,6 +13,9 @@ export type DesktopBridge = {
   createRepository(details: { name: string; description?: string; private?: boolean; starter?: boolean }): Promise<{ full_name: string; default_branch: string }>;
   githubRequest<T = unknown>(path: string, method?: string, body?: unknown): Promise<DesktopGitHubResult<T>>;
   selectRepository(repository: { full_name: string; default_branch: string }): Promise<boolean>;
+  getWorkspaceLocation(): Promise<{ root: string; defaultRoot: string; customized: boolean }>;
+  openWorkspaceFolder(repo: string): Promise<boolean>;
+  chooseWorkspaceLocation(): Promise<{ root: string; canceled: boolean }>;
   openRouterLogin(): Promise<{ key: string; userId?: string }>;
   connectIntegration(id: 'supabase' | 'mercadopago' | 'resend'): Promise<{ connected: boolean; tools: { name: string; description: string; inputSchema: unknown }[]; needsReconnect?: boolean }>;
   integrationStatus(id: 'supabase' | 'mercadopago' | 'resend'): Promise<{ connected: boolean; tools: { name: string; description: string; inputSchema: unknown }[]; needsReconnect?: boolean }>;
