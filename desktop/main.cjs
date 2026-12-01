@@ -685,6 +685,92 @@ function startLocalServer(root, manifest) {
   launch();
 }
 
+function previewSelectorScript(enabled) {
+  return `(() => {
+    const key = '__lovableChatAssistantSelector';
+    window[key]?.cleanup?.();
+    delete window[key];
+    if (!${Boolean(enabled)}) return true;
+    const doc = document;
+    const outline = doc.createElement('div');
+    const caption = doc.createElement('div');
+    const cursorStyle = doc.createElement('style');
+    outline.style.cssText = 'position:fixed;display:none;pointer-events:none;z-index:2147483646;border:2px solid #55d879;background:rgba(85,216,121,.12);border-radius:3px;box-shadow:0 0 0 1px rgba(4,16,8,.55);';
+    caption.style.cssText = 'position:fixed;display:none;pointer-events:none;z-index:2147483647;padding:2px 7px;border-radius:4px;background:#55d879;color:#07140b;font:600 11px/18px system-ui,sans-serif;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    cursorStyle.textContent = 'html.lca-selecting,html.lca-selecting *{cursor:crosshair!important}';
+    doc.documentElement.append(cursorStyle, outline, caption);
+    doc.documentElement.classList.add('lca-selecting');
+    let selected = null;
+    const choose = element => element.closest('button,a,input,textarea,select,[role="button"],[data-testid]')
+      || element.closest('section,article,main,header,footer,nav,aside,form,li,[role="region"]')
+      || element;
+    const update = element => {
+      if (!element || element === doc.documentElement || element === doc.body || ['SCRIPT','STYLE'].includes(element.tagName)) {
+        selected = null; outline.style.display = 'none'; caption.style.display = 'none'; return;
+      }
+      selected = choose(element);
+      const rect = selected.getBoundingClientRect();
+      outline.style.display = 'block';
+      outline.style.left = Math.max(0, rect.left) + 'px';
+      outline.style.top = Math.max(0, rect.top) + 'px';
+      outline.style.width = Math.max(0, rect.width) + 'px';
+      outline.style.height = Math.max(0, rect.height) + 'px';
+      const label = selected.id ? selected.tagName.toLowerCase() + '#' + selected.id : selected.tagName.toLowerCase() + (selected.classList?.length ? '.' + [...selected.classList].slice(0,2).join('.') : '');
+      caption.textContent = label;
+      caption.style.display = 'block';
+      caption.style.left = Math.max(0, rect.left) + 'px';
+      caption.style.top = Math.max(0, rect.top - 23) + 'px';
+    };
+    const onPointerOver = event => {
+      const raw = event.target instanceof Element ? event.target : event.target?.parentElement;
+      if (raw) update(raw);
+    };
+    const onPointerMove = () => { if (selected) update(selected); };
+    const onClick = event => {
+      const raw = event.target instanceof Element ? event.target : event.target?.parentElement;
+      if (!raw || !selected) return;
+      event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation();
+      const element = choose(raw);
+      const escape = value => window.CSS?.escape ? window.CSS.escape(value) : value.replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+      const pieces = []; let node = element;
+      while (node && node !== doc.body && pieces.length < 5) {
+        const tag = node.tagName.toLowerCase();
+        const classes = [...(node.classList || [])].filter(Boolean).slice(0,2);
+        let part = tag + (node.id ? '#' + escape(node.id) : classes.map(name => '.' + escape(name)).join(''));
+        const parent = node.parentElement;
+        if (!node.id && parent) { const peers = [...parent.children].filter(child => child.tagName === node.tagName); if (peers.length > 1) part += ':nth-of-type(' + (peers.indexOf(node) + 1) + ')'; }
+        pieces.unshift(part); if (node.id) break; node = parent;
+      }
+      const ariaLabel = element.getAttribute('aria-label') || '';
+      const text = (element.innerText || element.textContent || '').replace(/\\s+/g, ' ').trim().slice(0,320);
+      const id = element.id || ''; const classes = [...(element.classList || [])].slice(0,8);
+      const tag = element.tagName.toLowerCase(); const role = element.getAttribute('role') || '';
+      const label = (tag + (id ? ' #' + id : '') + (ariaLabel ? ' · ' + ariaLabel : text ? ' · ' + text.slice(0,100) : classes.length ? ' · .' + classes.slice(0,2).join('.') : '')).slice(0,180);
+      window.parent.postMessage({ type: 'LOVABLE_PREVIEW_ELEMENT_SELECTED', target: { tag, selector: (pieces.join(' > ') || tag).slice(0,500), id, classes, role, ariaLabel: ariaLabel.slice(0,200), text, label } }, '*');
+      window[key]?.cleanup?.();
+    };
+    const onKeyDown = event => { if (event.key === 'Escape') { window.parent.postMessage({ type: 'LOVABLE_PREVIEW_SELECTION_CANCELLED' }, '*'); window[key]?.cleanup?.(); } };
+    doc.addEventListener('pointerover', onPointerOver, true);
+    doc.addEventListener('pointermove', onPointerMove, true);
+    doc.addEventListener('click', onClick, true);
+    doc.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onPointerMove, true);
+    window.addEventListener('resize', onPointerMove);
+    window[key] = { cleanup() { doc.removeEventListener('pointerover', onPointerOver, true); doc.removeEventListener('pointermove', onPointerMove, true); doc.removeEventListener('click', onClick, true); doc.removeEventListener('keydown', onKeyDown, true); window.removeEventListener('scroll', onPointerMove, true); window.removeEventListener('resize', onPointerMove); doc.documentElement.classList.remove('lca-selecting'); outline.remove(); caption.remove(); cursorStyle.remove(); } };
+    return true;
+  })()`;
+}
+
+ipcMain.handle('preview:selection-mode', async (_event, enabled) => {
+  if (!window || window.isDestroyed() || !localUrl) throw new Error('A prévia local ainda não está pronta para selecionar elementos.');
+  const origin = new URL(localUrl).origin;
+  const frames = window.webContents.mainFrame.framesInSubtree;
+  const frame = frames.find(item => { try { return new URL(item.url).origin === origin; } catch { return false; } });
+  if (!frame) throw new Error('Não foi possível localizar o quadro da prévia para ativar o seletor.');
+  await frame.executeJavaScript(previewSelectorScript(Boolean(enabled)));
+  return true;
+});
+
 async function installPreviewDependencies(root, manifest, runId) {
   const hasDependencies = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies, ...manifest.optionalDependencies }).length > 0;
   if (!hasDependencies) return;

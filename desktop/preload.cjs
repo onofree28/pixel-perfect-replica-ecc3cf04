@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('desktopApp', {
   cancelProviderRequest: id => ipcRenderer.send('provider:cancel', id),
   startPreview: input => ipcRenderer.invoke('preview:start', input),
   updatePreview: input => ipcRenderer.invoke('preview:update', input),
+  setPreviewSelectionMode: enabled => ipcRenderer.invoke('preview:selection-mode', enabled),
   verifyProjectChanges: input => ipcRenderer.invoke('project:verify-changes', input),
   stopPreview: () => ipcRenderer.invoke('preview:stop'),
   openPreview: () => ipcRenderer.invoke('preview:open'),

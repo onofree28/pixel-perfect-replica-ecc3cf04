@@ -27,6 +27,7 @@ export type DesktopBridge = {
   cancelProviderRequest(id: string): void;
   startPreview(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<{ message: string }>;
   updatePreview(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<{ message: string }>;
+  setPreviewSelectionMode(enabled: boolean): Promise<boolean>;
   verifyProjectChanges(input: { repo: string; branch: string; base: string; changes: Change[] }): Promise<ProjectValidation>;
   stopPreview(): Promise<boolean>;
   openPreview(): Promise<boolean>;
