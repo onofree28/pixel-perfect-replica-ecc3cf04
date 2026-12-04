@@ -51,7 +51,9 @@ export async function loadCooldowns(scope: string): Promise<Cooldowns> {
     if (typeof localStorage !== "undefined") {
       try {
         return JSON.parse(localStorage.getItem(key) || "{}") as Cooldowns;
-      } catch {}
+      } catch {
+        // Ignore malformed persisted cooldown cache.
+      }
     }
     return memory[key] ?? {};
   }
@@ -104,19 +106,49 @@ export async function freeModels(base: string, signal: AbortSignal): Promise<str
   const data = (await r.json()) as {
     data: {
       id: string;
+      name?: string;
+      description?: string;
       pricing?: { prompt?: string; completion?: string };
       context_length?: number;
       architecture?: { output_modalities?: string[] };
+      supported_parameters?: string[];
+      endpoints?: string[];
     }[];
   };
+  const generationParameters = new Set([
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "response_format",
+    "structured_outputs",
+  ]);
+  const nonTextTasks =
+    /\b(toolcall|embedding|rerank|reranker|decision|classification|transcription|text[- ]to[- ]speech|image[- ]generation)\b/i;
   const models = data.data
-    .filter(
-      (m) =>
-        m.id.endsWith(":free") &&
-        Number(m.pricing?.prompt) === 0 &&
-        Number(m.pricing?.completion) === 0 &&
-        (m.architecture?.output_modalities ?? ["text"]).includes("text"),
-    )
+    .filter((model) => {
+      const supported = model.supported_parameters;
+      const hasTextGenerationParams = supported?.some((parameter) =>
+        generationParameters.has(parameter),
+      );
+      const onlyToolParameters = Boolean(
+        supported?.length &&
+        supported.every((parameter) => ["tools", "tool_choice"].includes(parameter)),
+      );
+      const isSpecializedNonText = nonTextTasks.test(
+        `${model.id} ${model.name ?? ""} ${model.description ?? ""}`,
+      );
+      return (
+        model.id.endsWith(":free") &&
+        Number(model.pricing?.prompt) === 0 &&
+        Number(model.pricing?.completion) === 0 &&
+        (model.architecture?.output_modalities ?? ["text"]).includes("text") &&
+        !isSpecializedNonText &&
+        !onlyToolParameters &&
+        (supported ? hasTextGenerationParams : true) &&
+        (!model.endpoints || model.endpoints.includes("/api/v1/chat/completions"))
+      );
+    })
     .sort((a, b) => (b.context_length ?? 0) - (a.context_length ?? 0))
     .map((m) => m.id);
   cache = { at: Date.now(), models };

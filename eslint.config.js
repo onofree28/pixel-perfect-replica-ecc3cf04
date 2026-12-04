@@ -6,7 +6,21 @@ import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["dist", ".output", ".vinxi"] },
+  {
+    ignores: [
+      "dist",
+      ".output",
+      ".vinxi",
+      "desktop/node_modules",
+      "desktop/release",
+      "desktop/installer-br",
+      "desktop/ui-dist",
+      "extension/app.js",
+      "extension/pdf.worker.min.mjs",
+      "public/pdf.worker.min.mjs",
+      "src/routeTree.gen.ts",
+    ],
+  },
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     files: ["**/*.{ts,tsx}"],

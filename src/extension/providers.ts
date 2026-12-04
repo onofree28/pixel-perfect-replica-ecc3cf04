@@ -26,6 +26,7 @@ export const providerNames: Record<Provider, string> = {
   lmstudio: "LM Studio",
   openai: "OpenAI compatível",
   chrome: "IA nativa do Chrome",
+  codex: "OpenAI Codex",
 };
 export { selectableProviders };
 export async function discoverModels(
@@ -70,7 +71,12 @@ export async function complete(
   signal: AbortSignal,
   attachments: Attachment[] = [],
   webSearch = false,
+  compatibilityFallbackDepth = 0,
 ): Promise<string> {
+  if (provider === "codex")
+    throw new Error(
+      "O Codex usa o App Server local e deve ser chamado pelo fluxo Desktop do chat.",
+    );
   if (provider === "chrome") {
     const api = nativeAPI();
     if (!api || (await api.availability()) === "unavailable")
@@ -120,7 +126,11 @@ export async function complete(
           /toolcall model requires|non-empty ['"]tools['"] array|tool choice/i.test(err.message);
         const limited = Boolean(err.status && isLimitError(err.status, err.message));
         const transientOrIncompatible = Boolean(
-          toolCompatibility || err.status === 404 || (err.status && err.status >= 500),
+          toolCompatibility ||
+          err.status === 400 ||
+          err.status === 404 ||
+          err.status === 422 ||
+          (err.status && err.status >= 500),
         );
         if (!limited && !transientOrIncompatible) throw e;
         if (limited) {
@@ -132,9 +142,13 @@ export async function complete(
         } else {
           unavailableReason = toolCompatibility
             ? "há modelos gratuitos incompatíveis com as ferramentas de pesquisa"
-            : err.status === 404
-              ? "alguns modelos foram removidos ou estão indisponíveis"
-              : "os servidores de alguns modelos estão instáveis";
+            : err.status === 400
+              ? "alguns modelos gratuitos rejeitaram o formato desta solicitação"
+              : err.status === 404
+                ? "alguns modelos foram removidos ou estão indisponíveis"
+                : err.status === 422
+                  ? "alguns modelos gratuitos retornaram apenas ferramentas ou uma resposta vazia"
+                  : "os servidores de alguns modelos estão instáveis";
         }
       }
     }
@@ -223,13 +237,17 @@ export async function complete(
       data.error as { metadata?: { headers?: Record<string, string>; raw?: string } } | undefined
     )?.metadata;
     const detail = [data.error?.message, meta?.raw].filter(Boolean).join(" — ");
-    if (
-      provider === "openrouter" &&
-      webSearch &&
-      response.status === 400 &&
-      /toolcall model requires|non-empty ['"]tools['"] array|tool choice/i.test(detail)
-    ) {
-      return complete(provider, config, system, input, signal, attachments, false);
+    if (provider === "openrouter" && response.status === 400 && compatibilityFallbackDepth === 0) {
+      return complete(
+        provider,
+        config,
+        system,
+        input,
+        signal,
+        attachments,
+        !webSearch,
+        compatibilityFallbackDepth + 1,
+      );
     }
     const err = new Error(
       `${providerNames[provider]} (${response.status}): ${detail || "A requisição foi recusada. Verifique modelo, chave, saldo e disponibilidade."}`,
@@ -244,7 +262,14 @@ export async function complete(
   }
   const data = (await response.json()) as {
     candidates?: { content?: { parts?: { text?: string }[] }; finishReason?: string }[];
-    choices?: { message?: { content?: string }; finish_reason?: string }[];
+    choices?: {
+      message?: {
+        content?: string | { type?: string; text?: string }[] | null;
+        refusal?: string | null;
+        tool_calls?: { type?: string; function?: { name?: string } }[];
+      };
+      finish_reason?: string;
+    }[];
     promptFeedback?: { blockReason?: string };
   };
   const finish =
@@ -253,15 +278,42 @@ export async function complete(
     throw new Error(
       "A resposta excedeu o limite do modelo. Reduza o pedido; nenhuma alteração foi preparada.",
     );
+  const message = data.choices?.[0]?.message;
+  const content = message?.content;
   const text =
     provider === "gemini"
-      ? data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("")
-      : data.choices?.[0]?.message?.content;
-  if (!text)
-    throw new Error(
-      "O provedor não retornou texto. Verifique filtros e compatibilidade do modelo.",
-    );
-  return text;
+      ? data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("")
+      : typeof content === "string"
+        ? content
+        : Array.isArray(content)
+          ? content.map((part) => part.text ?? "").join("")
+          : message?.refusal || "";
+  const responseText = text ?? "";
+  if (responseText.trim()) return responseText;
+
+  // Some free models only issue a web-search tool call and omit assistant text.
+  // Retry that same model once without tools before the free-model router rotates.
+  if (provider === "openrouter" && webSearch && compatibilityFallbackDepth === 0) {
+    return complete(provider, config, system, input, signal, attachments, false, 1);
+  }
+
+  const toolNames = message?.tool_calls
+    ?.map((call) => call.function?.name || call.type)
+    .filter(Boolean);
+  const detail = message?.refusal
+    ? ` O modelo informou: ${message.refusal.slice(0, 300)}`
+    : toolNames?.length
+      ? ` O modelo tentou usar ferramentas sem produzir resposta textual (${toolNames.join(", ")}).`
+      : finish
+        ? ` Motivo informado pelo modelo: ${finish}.`
+        : "";
+  const error = new Error(
+    `O modelo não retornou texto suficiente para continuar.${detail} Tente novamente ou escolha outro modelo.`,
+  ) as Error & { status?: number };
+  // A free:auto request treats an empty/tool-only response as model incompatibility,
+  // not as a confirmed quota limit, and continues with another free model.
+  if (provider === "openrouter") error.status = 422;
+  throw error;
 }
 export async function testProvider(
   provider: Provider,

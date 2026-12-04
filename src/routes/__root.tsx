@@ -85,7 +85,10 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { name: "description", content: "Assistente de programação com IA para projetos Lovable." },
       { name: "author", content: "Lovable" },
       { property: "og:title", content: "Lovable Chat Assistant 2.0" },
-      { property: "og:description", content: "Assistente de programação com IA para projetos Lovable." },
+      {
+        property: "og:description",
+        content: "Assistente de programação com IA para projetos Lovable.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
       { name: "twitter:site", content: "@Lovable" },
@@ -97,7 +100,10 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
-      { rel: "stylesheet", href: "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;700&display=swap" },
+      {
+        rel: "stylesheet",
+        href: "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;700&display=swap",
+      },
       { rel: "stylesheet", href: "/code.css" },
       { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
     ],

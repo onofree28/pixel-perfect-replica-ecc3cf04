@@ -1,6 +1,6 @@
 {
   "name": "lovable-chat-assistant-desktop",
-  "version": "0.2.3",
+  "version": "0.2.21",
   "private": true,
   "description": "Desktop local preview shell for Lovable Chat Assistant projects",
   "author": "Lovable Chat Assistant",
@@ -9,7 +9,8 @@
     "start": "concurrently -k \"vite --config vite.config.mjs --host 127.0.0.1 --port 5174\" \"wait-on tcp:5174 && electron . --dev\"",
     "build:ui": "vite build --config vite.config.mjs",
     "assets": "node scripts/create-icon.mjs && powershell -ExecutionPolicy Bypass -File scripts/create-brand-assets.ps1",
-    "dist": "npm run build:ui && npm run assets && electron-builder --win nsis"
+    "dist": "npm run build:ui && npm run assets && electron-builder --win nsis && npm run publish:installer",
+    "publish:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-installer.ps1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -34,6 +35,7 @@
     },
     "files": [
       "main.cjs",
+      "codex-app-server.cjs",
       "preload.cjs",
       "ui-dist/**/*",
       "package.json"
